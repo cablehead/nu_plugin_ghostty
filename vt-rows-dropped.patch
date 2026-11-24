@@ -1,0 +1,134 @@
+diff --git a/include/ghostty/vt/terminal.h b/include/ghostty/vt/terminal.h
+index bb887c0..77867d7 100644
+--- a/include/ghostty/vt/terminal.h
++++ b/include/ghostty/vt/terminal.h
+@@ -3088,6 +3088,29 @@ typedef enum GHOSTTY_ENUM_TYPED {
+    * Output type: GhosttyTerminalMemoryUsage *
+    */
+   GHOSTTY_TERMINAL_DATA_MEMORY_USAGE = 42,
++
++  /**
++   * The number of rows that have left the top of the active screen since
++   * it was made: scrollback pruned by its limit, and history erased from
++   * the top. A row's index from the top (0 is the oldest row kept) plus
++   * this count is an id that stays the same for as long as the row exists.
++   *
++   * Compare ids only while GHOSTTY_TERMINAL_DATA_ROWS_GENERATION and
++   * GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN stay the same.
++   *
++   * Output type: uint64_t *
++   */
++  GHOSTTY_TERMINAL_DATA_ROWS_DROPPED = 43,
++
++  /**
++   * Changes whenever the active screen's rows are renumbered by something
++   * other than rows leaving the top, such as rewrapping on resize or a
++   * reset. Row ids from GHOSTTY_TERMINAL_DATA_ROWS_DROPPED taken in
++   * different generations don't refer to the same rows.
++   *
++   * Output type: uint64_t *
++   */
++  GHOSTTY_TERMINAL_DATA_ROWS_GENERATION = 44,
+   GHOSTTY_TERMINAL_DATA_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
+ } GhosttyTerminalData;
+ 
+diff --git a/src/terminal/PageList.zig b/src/terminal/PageList.zig
+index 3474ae2..e962347 100644
+--- a/src/terminal/PageList.zig
++++ b/src/terminal/PageList.zig
+@@ -469,6 +469,17 @@ limits: Limits,
+ /// specifically for scrollbar information so we can have the total size.
+ total_rows: usize,
+ 
++/// The number of rows that have left the top of this list since it was
++/// made: pages pruned by the scrollback limit and history erased from the
++/// top. A row's index from the top plus this count is an id that stays the
++/// same for as long as the row exists, and is never reused.
++rows_dropped: u64 = 0,
++
++/// Bumped whenever rows are renumbered by something other than rows
++/// leaving the top, such as a reflow on resize or a reset. Row ids from
++/// different generations don't refer to the same rows.
++generation: u64 = 0,
++
+ /// The list of tracked pins. These are kept up to date automatically.
+ tracked_pins: PinSet,
+ 
+@@ -1049,6 +1060,7 @@ pub fn reset(self: *PageList) void {
+ 
+     // Our total rows always goes back to the default
+     self.total_rows = self.rows;
++    self.generation += 1;
+ 
+     // The pages the hints were measured from are gone.
+     self.grow_hints = @splat(null);
+@@ -1598,6 +1610,7 @@ fn resizeCols(
+         // At the end of the reflow, setup our total row cache
+         // log.warn("total old={} new={}", .{ self.total_rows, reflow_cursor.total_rows });
+         self.total_rows = reflow_cursor.total_rows;
++        self.generation += 1;
+     }
+ 
+     // If our total rows is less than our active rows, we need to grow.
+@@ -4276,6 +4289,7 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
+             self.total_rows += first.rows();
+             break :prune;
+         }
++        self.rows_dropped += first.rows();
+ 
+         // If we have a pin viewport cache then we need to update it.
+         if (self.viewport == .pin) viewport: {
+@@ -6408,6 +6422,15 @@ fn eraseRows(
+     // Update our total row count
+     self.total_rows -= erased;
+ 
++    // Erased history leaves from the top. Erasing active rows moves the
++    // rows under them up, so they are renumbered.
++    switch (tl_pt) {
++        .history => self.rows_dropped += erased,
++        else => if (erased > 0) {
++            self.generation += 1;
++        },
++    }
++
+     // If we deleted active, we need to regrow because one of our invariants
+     // is that we always have full active space.
+     if (tl_pt == .active) {
+@@ -7886,6 +7909,7 @@ const Limits = struct {
+             // by paths that already adjusted total_rows.
+             pagelist.erasePage(first, mode);
+             pagelist.total_rows -= first_rows;
++            pagelist.rows_dropped += first_rows;
+             removed += first_rows;
+         }
+ 
+diff --git a/src/terminal/c/terminal.zig b/src/terminal/c/terminal.zig
+index a5f6a31..3b48fc0 100644
+--- a/src/terminal/c/terminal.zig
++++ b/src/terminal/c/terminal.zig
+@@ -1979,6 +1979,8 @@ pub const TerminalData = enum(c_int) {
+     clipboard_write_max_bytes = 40,
+     mouse_shape = 41,
+     memory_usage = 42,
++    rows_dropped = 43,
++    rows_generation = 44,
+ 
+     _,
+ 
+@@ -2026,6 +2028,7 @@ pub const TerminalData = enum(c_int) {
+             .selection => selection_c.CSelection,
+             .mode => ModeConfig,
+             .memory_usage => TerminalMemoryUsage,
++            .rows_dropped, .rows_generation => u64,
+             _ => void,
+         };
+     }
+@@ -2104,6 +2107,8 @@ fn getTyped(
+         },
+         .total_rows => out.* = t.screens.active.pages.total_rows,
+         .scrollback_rows => out.* = t.screens.active.pages.total_rows - t.rows,
++        .rows_dropped => out.* = t.screens.active.pages.rows_dropped,
++        .rows_generation => out.* = t.screens.active.pages.generation,
+         .width_px => out.* = t.width_px,
+         .height_px => out.* = t.height_px,
+         .color_foreground => out.* = (t.colors.foreground.get() orelse return .no_value).cval(),

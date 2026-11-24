@@ -30,16 +30,16 @@ $t | ghostty paste "two\nlines"                # paste, bracketed if the program
 $t | ghostty resize 120 40
 $t | ghostty mouse press --button left --x 4 --y 2
 $t | ghostty focus true
-$t | ghostty window 1200 30                    # rows from 1200, as HTML: {fp, top, total, rows, cols, links, html}
+$t | ghostty window 1200 30                    # rows from 1200, as HTML: {fp, top, total, base, gen, rows, cols, links, html}
 $t | ghostty window 1200 30 --fp $fp           # {unchanged: true} if nothing changed
 $t | ghostty changes                           # the ticks: a record each time the program writes
 $t | ghostty palette                           # the <style> block the HTML's colours refer to
-$t | ghostty info                              # {total, rows, cols, seq, alive}, and the exit code once it ends
+$t | ghostty info                              # {total, base, gen, rows, cols, seq, alive}, and the exit code once it ends
 $t | ghostty close                             # end the program; its handle is never used again
 ghostty changes --all                          # every terminal's ticks on a single stream
 ```
 
-Row 0 is the oldest line kept. A terminal keeps 10,000 lines of scrollback unless you pass `--scrollback`. Mouse and focus reports reach the program only when it asked for them, as in any terminal.
+Row 0 is the oldest line kept. A terminal keeps 10,000 lines of scrollback unless you pass `--scrollback`. Once that is full, each new line pushes the oldest out and every row's number drops by one. `base` counts the rows pushed out, so row `i` has the id `base + i` for as long as it exists, and a page scrolled back can stay on the same rows while the output pours on. Ids compare only within one `gen`, which changes when the rows are numbered afresh: a resize that rewraps them, a reset, or a switch to or from the alternate screen. The ticks carry `base` and `gen` too. Mouse and focus reports reach the program only when it asked for them, as in any terminal.
 
 ## Links
 
@@ -63,11 +63,14 @@ http-nu --datastar-rocket --store ./store --plugin ./nu_plugin_ghostty 127.0.0.1
 
 ## Build
 
-The build needs [Zig](https://ziglang.org/) 0.17.1 and [libghostty-vt](https://github.com/ghostty-org/ghostty) 1.0.1, which comes as `ghostty-vt-1.0.1.xcframework.zip` from <https://release.files.ghostty.org/libghostty-vt/1.0.1/>. Unzip it, point `VT` at its macOS directory, and add the plugin to Nushell with [`plugin add`](https://www.nushell.sh/book/plugins.html):
+The build needs [Zig](https://ziglang.org/) 0.17.1 and [libghostty-vt](https://github.com/ghostty-org/ghostty) 1.0.1, built from Ghostty's source with [`vt-rows-dropped.patch`](vt-rows-dropped.patch). The patch adds the count of rows pushed out of the scrollback, which `base` comes from; libghostty-vt doesn't keep one yet. Build it, point `VT` at where it went, and add the plugin to Nushell with [`plugin add`](https://www.nushell.sh/book/plugins.html):
 
 ```sh
-VT=path/to/ghostty-vt.xcframework/macos-arm64_x86_64 ZIG=path/to/zig ./build.sh
-plugin add ./nu_plugin_ghostty
+git clone --branch vt-1.0.1 https://github.com/ghostty-org/ghostty
+git -C ghostty apply ../nu_plugin_ghostty/vt-rows-dropped.patch
+(cd ghostty && zig build -Demit-lib-vt -Doptimize=ReleaseFast --prefix "$PWD/../vt")
+VT=$PWD/vt ZIG=path/to/zig ./nu_plugin_ghostty/build.sh
+plugin add ./nu_plugin_ghostty/nu_plugin_ghostty
 ```
 
 The build script, [`build.sh`](build.sh), is for macOS only for now.

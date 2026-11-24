@@ -3,7 +3,7 @@
 //
 //   let t = ghostty spawn [bash -l] --cols 100 --rows 30
 //   $t | ghostty input "ls\r"
-//   $t | ghostty window 0 30 --fp $fp     # {fp, top, total, rows, cols, links, html} or {unchanged: true}
+//   $t | ghostty window 0 30 --fp $fp     # {fp, top, total, base, gen, rows, cols, links, html} or {unchanged: true}
 //   $t | ghostty changes                  # one record each time the program writes
 //   $t | ghostty key ArrowUp --mods 4      # a browser key, encoded as the program asked
 //   $t | ghostty paste "two\nlines"       # bracketed when the program asked
@@ -206,6 +206,7 @@ fn reader(term: *Term) void {
             t.seq = term.seq;
             subs = term.subs;
             _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, &t.total);
+            t.base = rowBase(term);
             t.rows = term.rows;
         }
         for (subs, 0..) |sid, i| {
@@ -229,6 +230,7 @@ fn reader(term: *Term) void {
         term.code = code;
         t.seq = term.seq;
         _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, &t.total);
+        t.base = rowBase(term);
         t.rows = term.rows;
         subs = term.subs;
         spans = term.sub_span;
@@ -250,10 +252,10 @@ fn reader(term: *Term) void {
     _ = c.pthread_mutex_unlock(&term.lock);
 }
 
-/// One record on a changes stream: {seq, total, rows, alive}, with the
+/// One record on a changes stream: {seq, total, base, gen, rows, alive}, with the
 /// program's exit code once it has ended, and the terminal's handle on a
 /// stream that hears every terminal.
-const Tick = struct { term: i64, seq: i64 = 0, total: usize = 0, rows: u16 = 0, alive: bool, code: ?i64 = null };
+const Tick = struct { term: i64, seq: i64 = 0, total: usize = 0, base: Base = .{}, rows: u16 = 0, alive: bool, code: ?i64 = null };
 
 fn tickRecord(j: *J, t: Tick, s: Span, with_term: bool) void {
     j.raw("{\"Record\":{\"val\":{");
@@ -266,6 +268,10 @@ fn tickRecord(j: *J, t: Tick, s: Span, with_term: bool) void {
     intV(j, t.seq, s);
     j.raw(",\"total\":");
     intV(j, @intCast(t.total), s);
+    j.raw(",\"base\":");
+    intV(j, t.base.base, s);
+    j.raw(",\"gen\":");
+    intV(j, t.base.gen, s);
     j.raw(",\"rows\":");
     intV(j, t.rows, s);
     j.raw(",\"alive\":");
@@ -366,9 +372,27 @@ fn modeOn(term: *Term, mode: c.GhosttyMode) bool {
     return m.value;
 }
 
-fn windowHtml(term: *Term, top_in: i64, height_in: i64, out_top: *i64, out_total: *i64, cursor: *Cursor, links: *std.ArrayList(Link)) ![]u8 {
+/// Where row 0 is in the terminal's life: `base` rows have left the top of
+/// the screen since it began, so row `i` is the row with id `base + i`,
+/// and keeps that id while the screen scrolls and its oldest rows are
+/// dropped. Ids compare only within one `gen`, which changes when the rows
+/// are renumbered some other way: rewrapped by a resize, a reset, or a
+/// switch to or from the alternate screen. Caller holds the lock.
+const Base = struct { base: i64 = 0, gen: i64 = 0 };
+fn rowBase(term: *Term) Base {
+    var dropped: u64 = 0;
+    var generation: u64 = 0;
+    var screen: c.GhosttyTerminalScreen = 0;
+    _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_ROWS_DROPPED, &dropped);
+    _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_ROWS_GENERATION, &generation);
+    _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
+    return .{ .base = @intCast(dropped), .gen = @intCast(generation * 2 + @as(u64, @intCast(screen))) };
+}
+
+fn windowHtml(term: *Term, top_in: i64, height_in: i64, out_top: *i64, out_total: *i64, out_base: *Base, cursor: *Cursor, links: *std.ArrayList(Link)) ![]u8 {
     _ = c.pthread_mutex_lock(&term.lock);
     defer _ = c.pthread_mutex_unlock(&term.lock);
+    out_base.* = rowBase(term);
     var total: usize = 0;
     _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, &total);
     var cx: u16 = 0;
@@ -1002,6 +1026,7 @@ fn run(id: i64, r: V) void {
         _ = c.pthread_mutex_lock(&term.lock);
         var total: usize = 0;
         _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, &total);
+        const base = rowBase(term);
         const seq = term.seq;
         const alive = term.alive;
         _ = c.pthread_mutex_unlock(&term.lock);
@@ -1009,6 +1034,10 @@ fn run(id: i64, r: V) void {
         defer j.deinit();
         j.raw("{\"Record\":{\"val\":{\"total\":");
         intV(&j, @intCast(total), s);
+        j.raw(",\"base\":");
+        intV(&j, base.base, s);
+        j.raw(",\"gen\":");
+        intV(&j, base.gen, s);
         j.raw(",\"rows\":");
         intV(&j, term.rows, s);
         j.raw(",\"cols\":");
@@ -1032,13 +1061,14 @@ fn run(id: i64, r: V) void {
         const height = (if (positional(call, 1)) |p| nuInt(p) else null) orelse return respondError(id, "give the height", s);
         var out_top: i64 = 0;
         var total: i64 = 0;
+        var base: Base = .{};
         var cursor: Cursor = .{};
         var links: std.ArrayList(Link) = .empty;
         defer {
             for (links.items) |l| alloc.free(l.url);
             links.deinit(alloc);
         }
-        const html = windowHtml(term, top, height, &out_top, &total, &cursor, &links) catch |e| return respondError(id, @errorName(e), s);
+        const html = windowHtml(term, top, height, &out_top, &total, &base, &cursor, &links) catch |e| return respondError(id, @errorName(e), s);
         defer alloc.free(html);
         var hasher = std.hash.Wyhash.init(0);
         hasher.update(html);
@@ -1057,6 +1087,9 @@ fn run(id: i64, r: V) void {
         hasher.update(&tb);
         std.mem.writeInt(i64, tb[0..8], cursor.x, .little);
         std.mem.writeInt(i64, tb[8..16], cursor.y, .little);
+        hasher.update(&tb);
+        std.mem.writeInt(i64, tb[0..8], base.base, .little);
+        std.mem.writeInt(i64, tb[8..16], base.gen, .little);
         hasher.update(&tb);
         hasher.update(if (cursor.mouse) "m" else "-");
         const fp = std.fmt.allocPrint(alloc, "{x:0>16}", .{hasher.final()}) catch @panic("oom");
@@ -1078,6 +1111,10 @@ fn run(id: i64, r: V) void {
         intV(&j, out_top, s);
         j.raw(",\"total\":");
         intV(&j, total, s);
+        j.raw(",\"base\":");
+        intV(&j, base.base, s);
+        j.raw(",\"gen\":");
+        intV(&j, base.gen, s);
         j.raw(",\"rows\":");
         intV(&j, term.rows, s);
         j.raw(",\"cols\":");
@@ -1126,6 +1163,7 @@ fn run(id: i64, r: V) void {
             // Asked after the end: a list holding the one record that says so.
             var t: Tick = .{ .term = term.handle, .seq = term.seq, .rows = term.rows, .alive = false, .code = term.code };
             _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, &t.total);
+            t.base = rowBase(term);
             var j: J = .{};
             defer j.deinit();
             j.raw("{\"List\":{\"vals\":[");
@@ -1198,12 +1236,12 @@ const signatures =
     \\ "required_positional":[{"name":"text","desc":"the bytes to send, such as \"ls\\r\"","shape":"String"}],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
     \\ "input_output_types":[["Int","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
-    \\{"sig":{"name":"ghostty window","description":"Rows of the terminal, scrollback included, as HTML.","extra_description":"Row 0 is the oldest line kept. With --fp, returns {unchanged: true} when the window is as it was.","search_terms":[],
+    \\{"sig":{"name":"ghostty window","description":"Rows of the terminal, scrollback included, as HTML.","extra_description":"Row 0 is the oldest line kept, and has the id `base`: row i keeps the id base + i while older rows are dropped, within one `gen`. With --fp, returns {unchanged: true} when the window is as it was.","search_terms":[],
     \\ "required_positional":[{"name":"top","desc":"first row","shape":"Int"},{"name":"height","desc":"number of rows","shape":"Int"}],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"},
     \\  {"long":"fp","short":null,"arg":"String","required":false,"desc":"the fp of the window you have"}],
     \\ "input_output_types":[["Int",{"Record":[]}]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
-    \\{"sig":{"name":"ghostty changes","description":"A stream with one record each time the program writes ({seq, total, rows, alive: true}), and a last one when it ends ({alive: false, code}).","extra_description":"With --all and no handle piped in: every terminal's changes on one stream, ones spawned later included, each record with its terminal's handle as `term`. The stream stays open as terminals come and go.","search_terms":[],
+    \\{"sig":{"name":"ghostty changes","description":"A stream with one record each time the program writes ({seq, total, base, gen, rows, alive: true}), and a last one when it ends ({alive: false, code}).","extra_description":"With --all and no handle piped in: every terminal's changes on one stream, ones spawned later included, each record with its terminal's handle as `term`. The stream stays open as terminals come and go.","search_terms":[],
     \\ "required_positional":[],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"},
     \\  {"long":"all","short":null,"arg":null,"required":false,"desc":"every terminal, on one stream"}],
