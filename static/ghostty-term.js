@@ -10,14 +10,17 @@
 //
 // With `pane`, the element opens no stream of its own: the page follows one
 // stream for every terminal and dispatches each tick on document as a
-// "ghostty-tick" event, {pane, seq, total, rows, alive, code} (demo/panes.nu).
+// "ghostty-tick" event, {pane, seq, total, base, gen, rows, alive, code}
+// (demo/panes.nu).
 //
 // The server under `src` answers:
-//   GET  {src}/live            SSE, event "tick": {seq, total, rows, alive}
-//                              each time the program writes, and a last one
-//                              with alive false and its exit code when it ends
-//   GET  {src}/win?top&h&fp    the rows top..top+h as {fp, top, total, rows,
-//                              cols, cursor, html}, or {unchanged: true}
+//   GET  {src}/live            SSE, event "tick": {seq, total, base, gen,
+//                              rows, alive} each time the program writes, and
+//                              a last one with alive false and its exit code
+//                              when it ends
+//   GET  {src}/win?top&h&fp    the rows top..top+h as {fp, top, total, base,
+//                              gen, rows, cols, cursor, html}, or
+//                              {unchanged: true}
 //   POST {src}/input           NDJSON frames: {t:"key", code, key, mods},
 //                              {t:"text", s}, {t:"paste", s},
 //                              {t:"resize", cols, rows},
@@ -208,6 +211,7 @@ rocket("ghostty-term", {
     const st = {
       total: 0, rows: 0, cols: 0,   // the terminal: rows kept, and its size
       top: -1, h: 0, fp: "",        // the window this page holds
+      base: 0, gen: -1,             // row 0's id, and the numbering it is in
       cursor: null,
       stick: true,                  // following the live output
       busy: false, again: false,
@@ -268,11 +272,31 @@ rocket("ghostty-term", {
     const covers = (w) => st.top >= 0 && w.top >= st.top && w.top + w.h <= st.top + st.h + 1;
     const showsActive = () => st.top >= 0 && st.top + st.h > activeTop();
 
-    const setTotal = (total, rows) => {
+    // Once the scrollback is full, each new row pushes the oldest out, and
+    // every row's number drops by one. `base` counts the rows pushed out (a
+    // row's id is base plus its number), so the page moves its window and
+    // its view up with them, and a view scrolled back stays on the same
+    // rows. A new `gen` means the rows were numbered afresh (a resize
+    // rewrapped them, or the alternate screen came or went): nothing held
+    // can be trusted, so the window is asked for again. Gives the rows the
+    // view moves up by, or null when the numbering is new.
+    const rebase = (base, gen) => {
+      if (base == null) return 0;
+      if (gen !== st.gen) { st.gen = gen; st.base = base; st.fp = ""; return null; }
+      const d = base - st.base;
+      if (d <= 0) return 0;
+      st.base = base;
+      st.top -= d;
+      if (st.top < 0) { st.top = -1; st.fp = ""; }
+      return d;
+    };
+
+    const setTotal = (total, rows, shift = 0) => {
+      const up = shift * rowH();
       st.total = total;
       if (rows) st.rows = rows;
       // Following, the bottom is the place; otherwise keep the row at the top.
-      place(geo(g ? g.dTop : null), st.stick ? null : docY());
+      place(geo(g ? g.dTop - up : null), st.stick ? null : docY() - up);
     };
 
     // ---- following the output
@@ -299,11 +323,15 @@ rocket("ghostty-term", {
         const res = await fetch(`${src}/win?${q}`);
         const r = await res.json();
         if (!r.unchanged) {
-          const y = docY();
+          // Rows pushed out since the last tick move the view up first. A
+          // window answered before a tick that already moved it sits that
+          // many rows higher.
+          const d = rebase(r.base, r.gen);
+          const y = docY() - (d || 0) * rowH();
           const old = g;
           win.innerHTML = r.html;
           applyLinks(win, r.links);
-          st.top = r.top; st.h = w.h; st.fp = r.fp;
+          st.top = r.top - (st.base - (r.base ?? st.base)); st.h = w.h; st.fp = r.fp;
           st.cols = r.cols; st.total = r.total; st.rows = r.rows;
           st.cursor = r.cursor;
           st.mouse = r.mouse;
@@ -314,7 +342,7 @@ rocket("ghostty-term", {
             place(geo(null), y);
           } else {
             // Mid-gesture: the row at the top of the view stays where it is.
-            const o = r.top * rowH(), b = o + w.h * rowH();
+            const o = st.top * rowH(), b = o + w.h * rowH();
             const dTop = y >= o && y <= b ? box.scrollTop - (y - o) : toDOM(old, o);
             place(geo(dTop), y);
           }
@@ -372,10 +400,13 @@ rocket("ghostty-term", {
     const live = props.pane ? paneTicks(props.pane) : new EventSource(`${src}/live`);
     live.addEventListener("tick", (ev) => {
       const t = JSON.parse(ev.data);
-      setTotal(t.total, t.rows);
+      const d = rebase(t.base, t.gen);
+      setTotal(t.total, t.rows, d || 0);
       if (t.alive === false) return ended(t.code);
-      // Scrolled back into history, nothing in view can have changed.
-      if (st.stick || showsActive()) fetchWindow(false);
+      // Scrolled back into history, nothing in view can have changed, unless
+      // the rows were numbered afresh or the ones held were pushed out.
+      if (d === null || st.top < 0) fetchWindow(true);
+      else if (st.stick || showsActive()) fetchWindow(false);
     });
     cleanup(() => live.close());
 
