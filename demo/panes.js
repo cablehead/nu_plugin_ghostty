@@ -174,7 +174,7 @@ function moveCol(dir) {
   if (i < 0) i = 0;
   const n = (i + dir + cols.length) % cols.length;
   const id = cols[n].querySelector(".pane")?.dataset.pane;
-  if (id) setSelected(id);
+  if (id) setSelected(id, { focus: mode === "focus" });
 }
 function moveInCol(dir) {
   const col = paneOf(selected)?.closest(".column") || columns()[0];
@@ -184,7 +184,7 @@ function moveInCol(dir) {
   let i = panes.findIndex((p) => p.dataset.pane === selected);
   if (i < 0) i = 0;
   const n = (i + dir + panes.length) % panes.length;
-  setSelected(panes[n].dataset.pane);
+  setSelected(panes[n].dataset.pane, { focus: mode === "focus" });
 }
 
 function comboKey(e) {
