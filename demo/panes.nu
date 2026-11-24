@@ -51,7 +51,7 @@ def next-n [] {
 
 # A pane's terminal: spawned, and its handle kept beside the layout.
 def spawn-pane [pid: string] {
-  let h = (ghostty spawn $pane_cmd --cols 100 --rows 30)
+  let h = (ghostty spawn $pane_cmd --cols 100 --rows 30 --scrollback 100000)
   null | .append $"pane-($pid).term" --ttl last:1 --meta {h: $h} | ignore
   $h
 }
