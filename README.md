@@ -73,7 +73,12 @@ VT=$PWD/vt ZIG=path/to/zig ./nu_plugin_ghostty/build.sh
 plugin add ./nu_plugin_ghostty/nu_plugin_ghostty
 ```
 
-The build script, [`build.sh`](build.sh), is for macOS only for now.
+The build script, [`build.sh`](build.sh), builds for the machine it runs on, macOS or Linux, or for `TARGET`. A static build for any x86_64 Linux, as built on x86_64 Linux:
+
+```sh
+(cd ghostty && zig build -Demit-lib-vt -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl --prefix "$PWD/../vt-linux")
+VT=$PWD/vt-linux ZIG=path/to/zig TARGET=x86_64-linux-musl ./nu_plugin_ghostty/build.sh
+```
 
 ## License
 
