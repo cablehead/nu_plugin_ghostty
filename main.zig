@@ -914,6 +914,41 @@ fn run(id: i64, r: V) void {
         return respondError(id, "too many open streams of every terminal", s);
     }
 
+    // The files a page needs to show a terminal, built into the binary, so
+    // a server hands out the ones that match this plugin.
+    if (std.mem.eql(u8, name, "ghostty assets")) {
+        var j: J = .{};
+        defer j.deinit();
+        j.raw("{\"List\":{\"vals\":[");
+        for (assets, 0..) |a, i| {
+            if (i > 0) j.raw(",");
+            strV(&j, a.name, s);
+        }
+        j.raw("],\"span\":");
+        spanJ(&j, s);
+        j.raw("}}");
+        return respondValue(id, j.buf.items);
+    }
+
+    if (std.mem.eql(u8, name, "ghostty asset")) {
+        const want = (if (positional(call, 0)) |p| nuStr(p) else null) orelse return respondError(id, "name a file, as ghostty assets lists them", s);
+        for (assets) |a| {
+            if (!std.mem.eql(u8, a.name, want)) continue;
+            var j: J = .{};
+            defer j.deinit();
+            strV(&j, a.body, s);
+            return respondValue(id, j.buf.items);
+        }
+        var names: J = .{};
+        defer names.deinit();
+        names.fmt("no file named {s}: the plugin has ", .{want});
+        for (assets, 0..) |a, i| {
+            if (i > 0) names.raw(" and ");
+            names.raw(a.name);
+        }
+        return respondError(id, names.buf.items, s);
+    }
+
     const h = inputHandle(input) orelse return respondError(id, "pipe in a handle from ghostty spawn", s);
     const term = getTerm(h) orelse return respondError(id, "no such terminal", s);
 
@@ -1223,6 +1258,13 @@ fn dropStream(sid: i64) void {
     }
 }
 
+/// The files ghostty asset hands out, as they were when the plugin was built.
+const Asset = struct { name: []const u8, body: []const u8 };
+const assets = [_]Asset{
+    .{ .name = "ghostty-term.js", .body = @embedFile("static/ghostty-term.js") },
+    .{ .name = "ghostty-term.css", .body = @embedFile("static/ghostty-term.css") },
+};
+
 const signatures =
     \\{"Signature":[
     \\{"sig":{"name":"ghostty spawn","description":"Run a program in a terminal kept by libghostty. Returns a handle.","extra_description":"","search_terms":["terminal","pty"],
@@ -1280,6 +1322,14 @@ const signatures =
     \\ "required_positional":[],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
     \\ "input_output_types":[["Int","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\{"sig":{"name":"ghostty assets","description":"The files a page needs to show a terminal, built into the plugin: its <ghostty-term> element and stylesheet.","extra_description":"","search_terms":["static","web component"],
+    \\ "required_positional":[],"optional_positional":[],"rest_positional":null,
+    \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
+    \\ "input_output_types":[["Nothing",{"List":"String"}]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\{"sig":{"name":"ghostty asset","description":"One of the files ghostty assets lists, as text, to serve to a page.","extra_description":"","search_terms":["static","web component"],
+    \\ "required_positional":[{"name":"name","desc":"the file, such as ghostty-term.js","shape":"String"}],"optional_positional":[],"rest_positional":null,
+    \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
+    \\ "input_output_types":[["Nothing","String"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty info","description":"A terminal's size, row count, write count and whether its program runs.","extra_description":"","search_terms":[],
     \\ "required_positional":[],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],

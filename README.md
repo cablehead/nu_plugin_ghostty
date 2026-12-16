@@ -16,6 +16,8 @@ The plugin runs each program in a libghostty-vt terminal on the server. The page
 <ghostty-term src="/term"></ghostty-term>
 ```
 
+The element's files are built into the plugin too, so a server hands out the ones that match the binary it runs: `ghostty asset ghostty-term.js` and `ghostty asset ghostty-term.css`.
+
 The element listens for ticks on `{src}/live`, asks `{src}/win` for rows, and posts keys, text, pastes and its size to `{src}/input`. It fits the terminal to its box, follows the live output, and stops following when you scroll up. A button then shows at its bottom right that jumps back to the bottom; the element's children, an [`ICONIFY`](https://github.com/cablehead/http-nu#html-dsl) icon say, are that button's icon. Hold Shift to select text when the program has taken the mouse.
 
 ## The plugin
@@ -37,6 +39,8 @@ $t | ghostty palette                           # the <style> block the HTML's co
 $t | ghostty info                              # {total, base, gen, rows, cols, seq, alive}, and the exit code once it ends
 $t | ghostty close                             # end the program; its handle is never used again
 ghostty changes --all                          # every terminal's ticks on a single stream
+ghostty assets                                 # the page's files built into the plugin: [ghostty-term.js ghostty-term.css]
+ghostty asset ghostty-term.js                  # one of them, as text, to serve
 ```
 
 Row 0 is the oldest line kept. A terminal keeps 10,000 lines of scrollback unless you pass `--scrollback`. Once that is full, each new line pushes the oldest out and every row's number drops by one. `base` counts the rows pushed out, so row `i` has the id `base + i` for as long as it exists, and a page scrolled back can stay on the same rows while the output pours on. Ids compare only within one `gen`, which changes when the rows are numbered afresh: a resize that rewraps them, a reset, or a switch to or from the alternate screen. The ticks carry `base` and `gen` too. Mouse and focus reports reach the program only when it asked for them, as in any terminal.
