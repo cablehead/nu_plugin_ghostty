@@ -53,6 +53,14 @@
 // Host API:
 //   park()    put focus on this terminal, so typed keys go to it
 //   follow()  scroll to the live output and stay there
+//   fit(true) send the terminal its size from this page, even unchanged:
+//             pages that show the same terminal share its size, and the
+//             last to fit sets it
+//   ended     true once the program has ended; the host then fires
+//             "ghostty-ended" {code, note}, which bubbles, and note is the
+//             line that says so, for the page to add to
+//   The host carries the class `focused` while it has focus; its cursor is
+//   solid then, and hollow otherwise.
 //   The host carries the class `unstuck` while the user has scrolled away,
 //   and shows a button that jumps back to the bottom and follows again. The
 //   element's children, if any, are that button's icon:
@@ -353,9 +361,15 @@ rocket("ghostty-term", {
       if (st.again) { st.again = false; fetchWindow(true); }
     };
 
+    // The cursor shows wherever the program shows it: solid and blinking
+    // while this terminal has focus and takes the keys, hollow while it
+    // hasn't, as Ghostty draws it in a window that isn't focused. The host
+    // carries `focused` while it has focus.
     const drawCursor = () => {
       const c = st.cursor;
-      const show = c && c.visible && host.contains(document.activeElement);
+      const focused = host.contains(document.activeElement);
+      host.classList.toggle("focused", focused);
+      const show = c && c.visible;
       cursorEl.hidden = !show;
       if (!show) return;
       // The cursor's row is a document row: place it within the window.
@@ -364,6 +378,7 @@ rocket("ghostty-term", {
       cursorEl.style.width = (cell?.w || 8) + "px";
       cursorEl.style.height = rowH() + "px";
       // Blinks, as Ghostty's does; solid again whenever it moves.
+      if (!focused) { cursorEl.classList.remove("blink"); cursorEl.dataset.at = ""; return; }
       const at = cursorEl.style.top + cursorEl.style.left;
       if (cursorEl.dataset.at !== at) {
         cursorEl.dataset.at = at;
@@ -425,6 +440,8 @@ rocket("ghostty-term", {
       note.textContent = code ? `The program ended, with exit code ${code}.` : "The program ended.";
       host.append(note);
       fetchWindow(true);
+      // The page may say more, such as how to start a new one.
+      host.dispatchEvent(new CustomEvent("ghostty-ended", { bubbles: true, detail: { code, note } }));
     };
     defineHostProp("ended", { get: () => over });
 
@@ -461,6 +478,14 @@ rocket("ghostty-term", {
       const data = ev.data || ta.value;
       ta.value = "";
       if (data) send({ t: "text", s: data });
+    });
+    // What reaches the box without a key the keydown below takes, as a
+    // phone's keyboard sends (no key named, 229), goes as text.
+    ta.addEventListener("input", () => {
+      if (composing) return;
+      const data = ta.value;
+      ta.value = "";
+      if (data) send({ t: "text", s: data.replace(/\n/g, "\r") });
     });
     on("keydown", (ev) => {
       if (ev.isComposing || ev.keyCode === 229 || composing) return;
@@ -574,20 +599,25 @@ rocket("ghostty-term", {
       for (; wheelX <= -sx; wheelX += sx) step("wheelleft");
     }, { passive: false });
 
-    // ---- fit the terminal to the box: whole columns and rows
+    // ---- fit the terminal to the box: whole columns and rows. Pages that
+    // show the same terminal share its size, and the last to fit sets it: a
+    // fit that finds the terminal at another page's size takes it back, and
+    // fit(true) sends the size even when nothing here changed.
     let lastFit = null;
-    const fit = () => {
+    const fit = (force) => {
       if (!host.clientWidth || !host.clientHeight || !measure()) return;
       const cols = Math.max(20, Math.floor(box.clientWidth / cell.w));
       const rows = Math.max(5, Math.floor(host.clientHeight / cell.h));
       box.style.height = rows * cell.h + "px";
-      if (!lastFit || lastFit.cols !== cols || lastFit.rows !== rows) {
+      const other = (st.cols && st.cols !== cols) || (st.rows && st.rows !== rows);
+      if (force === true || other || !lastFit || lastFit.cols !== cols || lastFit.rows !== rows) {
         lastFit = { cols, rows };
         send({ t: "resize", cols, rows });
       }
       setTotal(st.total, st.rows);
       fetchWindow(true);
     };
+    defineHostProp("fit", { value: (force) => { if (!nofit) fit(force === true); } });
     if (nofit) {
       measure();
       fetchWindow(true);
