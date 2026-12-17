@@ -254,9 +254,10 @@ fn reader(term: *Term) void {
 }
 
 fn nowNs() i64 {
-    var ts: c.struct_timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
-    return @as(i64, ts.tv_sec) * std.time.ns_per_s + ts.tv_nsec;
+    // Zig's own timespec: musl's C headers leave struct timespec opaque.
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
 fn sleepNs(ns: i64) void {
