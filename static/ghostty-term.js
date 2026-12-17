@@ -112,13 +112,14 @@ document.addEventListener("copy", (ev) => {
 // rows a long address wraps across, so each piece of it is a link to the
 // whole address. A link the program sent itself (OSC 8) already arrives as
 // an <a> from libghostty. Only http, https and mailto links stay links, as
-// ptyZZZ does: OSC 8 can carry any scheme, javascript: included. Every link
-// opens in a new tab.
+// ptyZZZ does: OSC 8 can carry any scheme, javascript: included. Any other
+// link becomes its text, as no tag is left for a page's link rules to
+// match. Every link opens in a new tab.
 const SAFE_HREF = /^(https?:\/\/|mailto:)/i;
 function applyLinks(root, links) {
   for (const a of root.querySelectorAll("a[href]")) {
     if (SAFE_HREF.test(a.getAttribute("href").trim())) { a.target = "_blank"; a.rel = "noopener"; }
-    else a.removeAttribute("href");
+    else a.replaceWith(...a.childNodes);
   }
   if (!links?.length) return;
   const byRow = new Map();
