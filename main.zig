@@ -4,7 +4,7 @@
 //   let t = ghostty spawn [bash -l] --cols 100 --rows 30
 //   $t | ghostty input "ls\r"
 //   $t | ghostty window 0 30 --fp $fp     # {fp, top, total, base, gen, rows, cols, links, html} or {unchanged: true}
-//   $t | ghostty changes                  # one record each time the program writes
+//   $t | ghostty changes                  # a record after the program writes, at most 60 a second
 //   $t | ghostty key ArrowUp --mods 4      # a browser key, encoded as the program asked
 //   $t | ghostty paste "two\nlines"       # bracketed when the program asked
 //   $t | ghostty mouse press --button left --x 4 --y 2   # reported when the program asked
@@ -146,6 +146,12 @@ const Term = struct {
     fd: c_int,
     pid: c.pid_t,
     lock: c.pthread_mutex_t,
+    /// signalled by the reader on each write, and when it stops reading
+    wrote: c.pthread_cond_t = undefined,
+    /// the reader has read the program's last output
+    read_done: bool = false,
+    /// reports the writes on the terminal's streams, paced (see `pacer`)
+    pacer_thread: ?std.Thread = null,
     /// the handle `ghostty spawn` returned: never reused, so a page that
     /// still names a closed terminal gets "no such terminal", not another one
     handle: i64 = 0,
@@ -168,8 +174,8 @@ var terms: [max_terms]?*Term = @splat(null);
 var terms_lock: c.pthread_mutex_t = undefined;
 var next_stream: i64 = 1;
 var next_handle: i64 = 1;
-/// `ghostty changes --all`: streams that hear every terminal, one record per
-/// write tagged with its terminal, and a last one when it ends. 0 when free.
+/// `ghostty changes --all`: streams that hear every terminal, a record after
+/// the program writes, tagged with its terminal, and a last one when it ends. 0 when free.
 var all_subs: [max_subs]i64 = @splat(0);
 var all_spans: [max_subs]Span = undefined;
 var all_lock: c.pthread_mutex_t = undefined;
@@ -196,24 +202,19 @@ fn reader(term: *Term) void {
     while (true) {
         const n = c.read(term.fd, &buf, buf.len);
         if (n <= 0) break;
-        var subs: [max_subs]i64 = undefined;
-        var t: Tick = .{ .term = term.handle, .alive = true };
-        {
-            _ = c.pthread_mutex_lock(&term.lock);
-            defer _ = c.pthread_mutex_unlock(&term.lock);
-            c.ghostty_terminal_vt_write(term.t, &buf, @intCast(n));
-            term.seq += 1;
-            t.seq = term.seq;
-            subs = term.subs;
-            _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, &t.total);
-            t.base = rowBase(term);
-            t.rows = term.rows;
-        }
-        for (subs, 0..) |sid, i| {
-            if (sid != 0) sendTick(sid, t, term.sub_span[i], false);
-        }
-        sendAll(t);
+        _ = c.pthread_mutex_lock(&term.lock);
+        defer _ = c.pthread_mutex_unlock(&term.lock);
+        c.ghostty_terminal_vt_write(term.t, &buf, @intCast(n));
+        term.seq += 1;
+        _ = c.pthread_cond_signal(&term.wrote);
     }
+    _ = c.pthread_mutex_lock(&term.lock);
+    term.read_done = true;
+    _ = c.pthread_cond_signal(&term.wrote);
+    _ = c.pthread_mutex_unlock(&term.lock);
+    // The pacer's last record goes out before the one that says the program
+    // has ended.
+    if (term.pacer_thread) |th| th.join();
     // The program has ended: its code, then one last record saying so on each
     // open stream, then the end of the terminal's own streams. The streams of
     // every terminal stay open, for the next.
@@ -250,6 +251,71 @@ fn reader(term: *Term) void {
     _ = c.pthread_mutex_lock(&term.lock);
     term.done = true;
     _ = c.pthread_mutex_unlock(&term.lock);
+}
+
+fn nowNs() i64 {
+    var ts: c.struct_timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
+    return @as(i64, ts.tv_sec) * std.time.ns_per_s + ts.tv_nsec;
+}
+
+fn sleepNs(ns: i64) void {
+    if (ns > 0) _ = c.usleep(@intCast(@divTrunc(ns + 999, 1000)));
+}
+
+/// A record goes out no sooner than this after the last one started, so a
+/// burst of writes (a build log, `cat` of a long file) is about 60 records a
+/// second, not one per write.
+const pace_ns: i64 = 16 * std.time.ns_per_ms;
+/// After a quiet spell, the first write waits this long, so a line and the
+/// newline that the pty hands over as a second read go out as one record.
+const settle_ns: i64 = 1 * std.time.ns_per_ms;
+/// While the program marks a redraw as in progress (synchronized output,
+/// mode 2026), no record goes out, so a page never draws half a screen; for
+/// at most this long, so a program that never ends the redraw can't stall it.
+const sync_max_ns: i64 = 150 * std.time.ns_per_ms;
+
+/// Reports the terminal's writes on its streams: at most one record per
+/// `pace_ns`, always one after the last write. Ends when the reader does.
+fn pacer(term: *Term) void {
+    var sent: i64 = 0;
+    var last_start: i64 = nowNs() - pace_ns;
+    while (true) {
+        {
+            _ = c.pthread_mutex_lock(&term.lock);
+            defer _ = c.pthread_mutex_unlock(&term.lock);
+            while (term.seq == sent and !term.read_done) _ = c.pthread_cond_wait(&term.wrote, &term.lock);
+            if (term.seq == sent) return;
+        }
+        sleepNs(@max(last_start + pace_ns - nowNs(), settle_ns));
+        const hold_end = nowNs() + sync_max_ns;
+        while (nowNs() < hold_end) {
+            _ = c.pthread_mutex_lock(&term.lock);
+            const syncing = modeOn(term, c.GHOSTTY_MODE_SYNCHRONIZED_OUTPUT) and !term.read_done;
+            _ = c.pthread_mutex_unlock(&term.lock);
+            if (!syncing) break;
+            sleepNs(settle_ns);
+        }
+        last_start = nowNs();
+        var subs: [max_subs]i64 = undefined;
+        var spans: [max_subs]Span = undefined;
+        var t: Tick = .{ .term = term.handle, .alive = true };
+        {
+            _ = c.pthread_mutex_lock(&term.lock);
+            defer _ = c.pthread_mutex_unlock(&term.lock);
+            sent = term.seq;
+            t.seq = term.seq;
+            subs = term.subs;
+            spans = term.sub_span;
+            _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, &t.total);
+            t.base = rowBase(term);
+            t.rows = term.rows;
+        }
+        for (subs, 0..) |sid, i| {
+            if (sid != 0) sendTick(sid, t, spans[i], false);
+        }
+        sendAll(t);
+    }
 }
 
 /// One record on a changes stream: {seq, total, base, gen, rows, alive}, with the
@@ -328,6 +394,7 @@ fn spawnTerm(argv: []const []const u8, cols: u16, rows: u16, scrollback: usize) 
     const term = try alloc.create(Term);
     term.* = .{ .t = undefined, .fmt = undefined, .fd = fd, .pid = pid, .lock = undefined, .cols = cols, .rows = rows };
     _ = c.pthread_mutex_init(&term.lock, null);
+    _ = c.pthread_cond_init(&term.wrote, null);
     if (c.ghostty_terminal_new(null, &term.t, cols, rows) != c.GHOSTTY_SUCCESS) return error.TerminalFailed;
     // libghostty keeps 10,000 bytes of history by default, a few hundred
     // rows. Lift the byte limit, so --scrollback's line count is the limit.
@@ -353,6 +420,7 @@ fn spawnTerm(argv: []const []const u8, cols: u16, rows: u16, scrollback: usize) 
             term.handle = next_handle;
             next_handle += 1;
             slot.* = term;
+            term.pacer_thread = try std.Thread.spawn(.{}, pacer, .{term});
             const th = try std.Thread.spawn(.{}, reader, .{term});
             th.detach();
             return term.handle;
@@ -1283,7 +1351,7 @@ const signatures =
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"},
     \\  {"long":"fp","short":null,"arg":"String","required":false,"desc":"the fp of the window you have"}],
     \\ "input_output_types":[["Int",{"Record":[]}]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
-    \\{"sig":{"name":"ghostty changes","description":"A stream with one record each time the program writes ({seq, total, base, gen, rows, alive: true}), and a last one when it ends ({alive: false, code}).","extra_description":"With --all and no handle piped in: every terminal's changes on one stream, ones spawned later included, each record with its terminal's handle as `term`. The stream stays open as terminals come and go.","search_terms":[],
+    \\{"sig":{"name":"ghostty changes","description":"A stream with a record after the program writes ({seq, total, base, gen, rows, alive: true}), at most one every 16 ms, and none while the program marks a redraw as in progress (for up to 150 ms), and a last one when it ends ({alive: false, code}).","extra_description":"With --all and no handle piped in: every terminal's changes on one stream, ones spawned later included, each record with its terminal's handle as `term`. The stream stays open as terminals come and go.","search_terms":[],
     \\ "required_positional":[],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"},
     \\  {"long":"all","short":null,"arg":null,"required":false,"desc":"every terminal, on one stream"}],

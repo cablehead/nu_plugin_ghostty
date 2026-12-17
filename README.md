@@ -6,7 +6,7 @@ nu_plugin_ghostty projects terminals into a web page as plain HTML. The terminal
 
 ## The projection
 
-The plugin runs each program in a libghostty-vt terminal on the server. The page asks for the rows it is showing, and the plugin answers with those rows as HTML, in their colours. Rows that scroll off the top stay on the server, so the page can scroll back through all of them while it holds only what is in view. Each time the program writes, the plugin sends a tick, and the page asks again for the rows it shows.
+The plugin runs each program in a libghostty-vt terminal on the server. The page asks for the rows it is showing, and the plugin answers with those rows as HTML, in their colours. Rows that scroll off the top stay on the server, so the page can scroll back through all of them while it holds only what is in view. After the program writes, the plugin sends a tick, and the page asks again for the rows it shows. A burst of writes, such as a long build log, makes at most one tick every 16 ms, so about 60 a second. While a program marks a redraw as in progress (synchronized output, mode 2026), the plugin holds the tick until the redraw ends, for up to 150 ms, so a page never draws half a screen.
 
 ## ghostty-term
 
@@ -34,7 +34,7 @@ $t | ghostty mouse press --button left --x 4 --y 2
 $t | ghostty focus true
 $t | ghostty window 1200 30                    # rows from 1200, as HTML: {fp, top, total, base, gen, rows, cols, links, html}
 $t | ghostty window 1200 30 --fp $fp           # {unchanged: true} if nothing changed
-$t | ghostty changes                           # the ticks: a record each time the program writes
+$t | ghostty changes                           # the ticks: a record after the program writes, at most 60 a second
 $t | ghostty palette                           # the <style> block the HTML's colours refer to
 $t | ghostty info                              # {total, base, gen, rows, cols, seq, alive}, and the exit code once it ends
 $t | ghostty close                             # end the program; its handle is never used again
