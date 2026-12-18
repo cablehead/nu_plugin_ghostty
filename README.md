@@ -73,7 +73,7 @@ http-nu --datastar-rocket --store ./store --plugin ./nu_plugin_ghostty 127.0.0.1
 
 ## Build
 
-Each [release](https://github.com/cablehead/nu_plugin_ghostty/releases) has the plugin built for macOS on Apple silicon, and static for Linux on x86_64 and aarch64, each with its sha256. A tag `v<version>` builds them as below (`.github/workflows/release.yml`).
+Each [release](https://github.com/cablehead/nu_plugin_ghostty/releases) has the plugin built for macOS on Apple silicon, and static for Linux on x86_64 and aarch64, each with its sha256. A tag `v<version>` builds them as below (`.github/workflows/release.yml`). Every push and pull request to main builds the same three and runs [`scripts/smoke.nu`](scripts/smoke.nu) on each in Nushell (`.github/workflows/ci.yml`). There is no Windows build: the plugin starts programs with `forkpty`.
 
 The build needs [Zig](https://ziglang.org/) 0.17.1 and [libghostty-vt](https://github.com/ghostty-org/ghostty) 1.0.1, built from Ghostty's source with [`vt-rows-dropped.patch`](vt-rows-dropped.patch). The patch adds the count of rows pushed out of the scrollback, which `base` comes from; libghostty-vt doesn't keep one yet. Build it, point `VT` at where it went, and add the plugin to Nushell with [`plugin add`](https://www.nushell.sh/book/plugins.html):
 
