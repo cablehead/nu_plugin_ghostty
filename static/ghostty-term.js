@@ -76,8 +76,9 @@ const NAMED = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End",
 
 // A key as the plugin takes it: the physical key (KeyboardEvent.code), the
 // character it made, and the modifiers (1 shift, 2 alt, 4 ctrl, 8 meta). The
-// plugin encodes it against the program's live input modes.
-function keyFrame(ev) {
+// plugin encodes it against the program's live input modes. asAlt: the
+// Option key held is one the element's option-as-alt names.
+function keyFrame(ev, asAlt = false) {
   if (["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(ev.key)) return null;
   const mods = (ev.shiftKey ? 1 : 0) | (ev.altKey ? 2 : 0) | (ev.ctrlKey ? 4 : 0) | (ev.metaKey ? 8 : 0);
   if (ev.key.length === 1) {
@@ -87,6 +88,11 @@ function keyFrame(ev) {
     // glyph, without the alt bit.
     if (ev.altKey && !ev.ctrlKey) {
       const letter = /^Key([A-Z])$/.exec(ev.code)?.[1]?.toLowerCase();
+      // Option as Alt sends the key under it, with the alt bit: Option+J is
+      // Alt and j, not the glyph. Letters and digits only, as a browser
+      // doesn't say what other keys make without Option.
+      const plain = letter ? (ev.shiftKey ? letter.toUpperCase() : letter) : /^Digit(\d)$/.exec(ev.code)?.[1];
+      if (asAlt && plain) return { t: "key", code: ev.code, key: plain, mods };
       if (!(letter && ev.key.toLowerCase() === letter)) return { t: "text", s: ev.key };
     }
     return { t: "key", code: ev.code, key: ev.key, mods };
@@ -488,13 +494,31 @@ rocket("ghostty-term", {
       ta.value = "";
       if (data) send({ t: "text", s: data.replace(/\n/g, "\r") });
     });
+    // option-as-alt: "left", "right" or "true" (both) makes that Option key
+    // send Alt, as Ghostty's macos-option-as-alt does; the other still types
+    // the glyphs a layout puts on Option. A key event doesn't say which Alt
+    // is down, so the Alt keys' own presses are followed.
+    const altDown = { AltLeft: false, AltRight: false };
+    const altState = (ev) => {
+      if (ev.code in altDown) altDown[ev.code] = ev.type === "keydown";
+      if (!ev.altKey) altDown.AltLeft = altDown.AltRight = false;
+    };
+    const altClear = () => { altDown.AltLeft = altDown.AltRight = false; };
+    addEventListener("keydown", altState, true);
+    addEventListener("keyup", altState, true);
+    addEventListener("blur", altClear);
+    cleanup(() => { removeEventListener("keydown", altState, true); removeEventListener("keyup", altState, true); removeEventListener("blur", altClear); });
+    const optionAsAlt = () => {
+      const v = host.getAttribute("option-as-alt");
+      return v === "left" ? altDown.AltLeft : v === "right" ? altDown.AltRight : v === "true" || v === "";
+    };
     on("keydown", (ev) => {
       if (ev.isComposing || ev.keyCode === 229 || composing) return;
       if (ev.ctrlKey && !ev.altKey && !ev.metaKey && ev.key === "c") {
         const sel = getSelection().toString();
         if (sel) { navigator.clipboard.writeText(sel).catch(() => {}); ev.preventDefault(); return; }
       }
-      const frame = keyFrame(ev);
+      const frame = keyFrame(ev, optionAsAlt());
       if (!frame) return;
       if (document.activeElement !== ta) ta.focus({ preventScroll: true });
       ev.preventDefault();
