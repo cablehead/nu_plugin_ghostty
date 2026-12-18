@@ -1,75 +1,22 @@
 name: release
 
-# Builds nu_plugin_ghostty as the README's Build section says: Zig 0.17.1,
-# and libghostty-vt from Ghostty's vt-1.0.1 with vt-rows-dropped.patch. For
-# macOS on Apple silicon, and for Linux on x86_64 and aarch64 as static musl
-# binaries that run on any distribution. A pushed tag v<version> attaches
-# each binary, with its sha256, to the release of that tag, as
+# A pushed tag v<version> builds the plugin (build.yml) and attaches each
+# binary, with its sha256, to the release of that tag, as
 # nu_plugin_ghostty-v<version>-<target>, where <target> is darwin-arm64,
-# linux-amd64 or linux-arm64. Each binary is loaded into Nushell and runs
-# scripts/smoke.nu before it is named. Run by hand, or from ci.yml, it only
-# builds and tests.
+# linux-amd64 or linux-arm64.
 
 on:
   push:
     tags: ['v*']
-  workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: build ${{ matrix.target }}
-    strategy:
-      matrix:
-        include:
-          # zig: Zig's own name for the runner's system, and the sha256 of its
-          # 0.17.1 tarball, from https://ziglang.org/download/index.json;
-          # nu: the Nushell release built for the runner, for the smoke test
-          - { target: darwin-arm64, nu: aarch64-apple-darwin, os: macos-15, zig: aarch64-macos, zig_sha256: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d, zig_target: '' }
-          - { target: linux-amd64, nu: x86_64-unknown-linux-musl, os: ubuntu-24.04, zig: x86_64-linux, zig_sha256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a, zig_target: x86_64-linux-musl }
-          - { target: linux-arm64, nu: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, zig: aarch64-linux, zig_sha256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795, zig_target: aarch64-linux-musl }
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: plugin
-      - name: Zig 0.17.1
-        run: |
-          curl -fsSL -o zig.tar.xz "https://ziglang.org/download/0.17.1/zig-${{ matrix.zig }}-0.17.1.tar.xz"
-          echo "${{ matrix.zig_sha256 }}  zig.tar.xz" | shasum -a 256 -c
-          mkdir zig && tar -xJf zig.tar.xz -C zig --strip-components=1
-          echo "$PWD/zig" >> "$GITHUB_PATH"
-      - name: libghostty-vt 1.0.1, patched
-        run: |
-          git clone --depth 1 --branch vt-1.0.1 https://github.com/ghostty-org/ghostty
-          git -C ghostty apply "$GITHUB_WORKSPACE/plugin/vt-rows-dropped.patch"
-          cd ghostty
-          zig build -Demit-lib-vt -Doptimize=ReleaseFast ${{ matrix.zig_target && format('-Dtarget={0}', matrix.zig_target) || '' }} --prefix "$GITHUB_WORKSPACE/vt"
-      - name: the plugin
-        run: VT="$GITHUB_WORKSPACE/vt" TARGET="${{ matrix.zig_target }}" ./plugin/build.sh
-      - name: smoke test, in Nushell 0.117.0
-        run: |
-          curl -fsSL -o nu.tar.gz "https://github.com/nushell/nushell/releases/download/0.117.0/nu-0.117.0-${{ matrix.nu }}.tar.gz"
-          mkdir nu && tar -xzf nu.tar.gz -C nu --strip-components=1
-          ./nu/nu --no-config-file --plugins "$PWD/plugin/nu_plugin_ghostty" plugin/scripts/smoke.nu
-      - name: name it for the release
-        run: |
-          name="nu_plugin_ghostty-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
-          mkdir dist
-          cp plugin/nu_plugin_ghostty "dist/$name"
-          file "dist/$name"
-          if [ "$RUNNER_OS" = Linux ]; then file "dist/$name" | grep -E 'statically linked|static-pie linked'; fi
-          (cd dist && shasum -a 256 "$name" > "$name.sha256" && cat "$name.sha256")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}
-          path: dist/*
+    uses: ./.github/workflows/build.yml
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-24.04
     permissions:
