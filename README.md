@@ -18,6 +18,12 @@ The plugin runs each program in a libghostty-vt terminal on the server. The page
 
 The element's files are built into the plugin too, so a server hands out the ones that match the binary it runs: `ghostty asset ghostty-term.js` and `ghostty asset ghostty-term.css`.
 
+On a Mac, Option types glyphs, so Option+J sends `∆`, not Alt and j. `option-as-alt` makes an Option key send Alt, as Ghostty's `macos-option-as-alt` does: `left` or `right` for that key alone, `true` for both. The other key still types the glyphs a layout puts on Option, so a Danish layout keeps right Option+I for `|` while left Option+J goes to the program as Alt and j. It covers letters and digits, as a browser doesn't say what other keys make without Option.
+
+```html
+<ghostty-term src="/term" option-as-alt="left"></ghostty-term>
+```
+
 The element listens for ticks on `{src}/live`, asks `{src}/win` for rows, and posts keys, text, pastes and its size to `{src}/input`. It fits the terminal to its box, follows the live output, and stops following when you scroll up. A button then shows at its bottom right that jumps back to the bottom; the element's children, an [`ICONIFY`](https://github.com/cablehead/http-nu#html-dsl) icon say, are that button's icon. Hold Shift to select text when the program has taken the mouse.
 
 ## The plugin
