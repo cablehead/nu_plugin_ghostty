@@ -3,7 +3,9 @@ name: release
 # A pushed tag v<version> builds the plugin (build.yml) and attaches each
 # binary, with its sha256, to the release of that tag, as
 # nu_plugin_ghostty-v<version>-<target>, where <target> is darwin-arm64,
-# linux-amd64, linux-arm64 or windows-amd64.exe.
+# linux-amd64, linux-arm64 or windows-amd64.exe. The release notes are
+# changes/v<version>.md, written before the tag as xs writes its own; without
+# one, the notes are the commit subjects since the previous tag.
 
 on:
   push:
@@ -22,10 +24,25 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "nu_plugin_ghostty for macOS on Apple silicon, for Linux on x86_64 and aarch64 (static), and for Windows on x86_64 (Windows 10 1809 or later), built with Zig 0.17.1 and libghostty-vt 1.0.1 with vt-rows-dropped.patch. Each binary has its sha256 beside it."
+      - name: release notes
+        run: |
+          notes="changes/$GITHUB_REF_NAME.md"
+          if [ ! -f "$notes" ]; then
+            previous=$(git tag --list 'v*' --sort=-version:refname | grep -A1 "^$GITHUB_REF_NAME\$" | tail -1)
+            if [ -n "$previous" ] && [ "$previous" != "$GITHUB_REF_NAME" ]; then
+              git log --format='- %s' "$previous..$GITHUB_REF_NAME" > "$notes"
+            else
+              git log --format='- %s' "$GITHUB_REF_NAME" > "$notes"
+            fi
+          fi
+          cat "$notes"
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file "changes/$GITHUB_REF_NAME.md"
         env:
           GH_TOKEN: ${{ github.token }}
