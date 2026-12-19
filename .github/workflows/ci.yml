@@ -34,20 +34,23 @@ jobs:
         run: |
           curl -fsSL -o zig.zip "https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip"
           echo "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e  zig.zip" | sha256sum -c
-          unzip -q zig.zip && mv zig-x86_64-windows-0.17.1 zig
+          7z x -bd zig.zip > /dev/null
+          mv zig-x86_64-windows-0.17.1 zig
+          ./zig/zig.exe version
           cygpath -w "$PWD/zig" >> "$GITHUB_PATH"
       - name: libghostty-vt 1.0.1, patched
         run: |
           git clone --depth 1 --branch vt-1.0.1 https://github.com/ghostty-org/ghostty
           git -C ghostty apply "$GITHUB_WORKSPACE/plugin/vt-rows-dropped.patch"
           cd ghostty
+          zig version
           zig build -Demit-lib-vt -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu --prefix "$GITHUB_WORKSPACE/vt"
       - name: the plugin
         run: VT="$GITHUB_WORKSPACE/vt" TARGET=x86_64-windows-gnu ./plugin/build.sh
       - name: smoke test, in Nushell 0.117.0
         run: |
           curl -fsSL -o nu.zip "https://github.com/nushell/nushell/releases/download/0.117.0/nu-0.117.0-x86_64-pc-windows-msvc.zip"
-          unzip -q nu.zip -d nu
+          7z x -bd -onu nu.zip > /dev/null
           nu=$(find nu -name nu.exe | head -1)
           "$nu" --no-config-file --plugins "$(cygpath -w "$PWD/plugin/nu_plugin_ghostty.exe")" plugin/scripts/smoke.nu
       - uses: actions/upload-artifact@v4
