@@ -22,6 +22,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("c.zig");
 const keys = @import("keys.zig");
+const windows = builtin.os.tag == .windows;
+/// Windows has no forkpty: the program runs on a pseudoconsole instead.
+const pty_win = @import("pty_win.zig");
 
 /// The nushell minor versions whose plugin messages this speaks. The plugin
 /// answers the engine's Hello with the engine's own version when its minor
@@ -34,14 +37,22 @@ const alloc = std.heap.c_allocator;
 
 var out_lock: c.pthread_mutex_t = undefined;
 
+/// What output goes to: a file descriptor, or a handle on Windows, where a
+/// terminal's is its program's input pipe.
+const Fd = if (windows) pty_win.HANDLE else c_int;
+/// nushell's end of the protocol. On Windows it is written with WriteFile,
+/// so no text mode turns a newline into CRLF.
+var stdout_fd: Fd = if (windows) undefined else 1;
+
 fn send(msg: []const u8) void {
     _ = c.pthread_mutex_lock(&out_lock);
     defer _ = c.pthread_mutex_unlock(&out_lock);
-    writeAll(1, msg);
-    writeAll(1, "\n");
+    writeAll(stdout_fd, msg);
+    writeAll(stdout_fd, "\n");
 }
 
-fn writeAll(fd: c_int, bytes: []const u8) void {
+fn writeAll(fd: Fd, bytes: []const u8) void {
+    if (windows) return pty_win.writeAll(fd, bytes);
     var off: usize = 0;
     while (off < bytes.len) {
         const n = c.write(fd, bytes.ptr + off, bytes.len - off);
@@ -143,8 +154,9 @@ const Term = struct {
     pfmt: c.GhosttyFormatter = null,
     enc: c.GhosttyKeyEncoder = null,
     menc: c.GhosttyMouseEncoder = null,
-    fd: c_int,
-    pid: c.pid_t,
+    fd: Fd,
+    /// on Windows, the pseudoconsole and its program
+    pid: if (windows) *pty_win.Pty else c.pid_t,
     lock: c.pthread_mutex_t,
     /// signalled by the reader on each write, and when it stops reading
     wrote: c.pthread_cond_t = undefined,
@@ -200,7 +212,7 @@ fn onWritePty(_: c.GhosttyTerminal, userdata: ?*anyopaque, data: [*c]const u8, l
 fn reader(term: *Term) void {
     var buf: [65536]u8 = undefined;
     while (true) {
-        const n = c.read(term.fd, &buf, buf.len);
+        const n = if (windows) pty_win.readOutput(term.pid, &buf) else c.read(term.fd, &buf, buf.len);
         if (n <= 0) break;
         _ = c.pthread_mutex_lock(&term.lock);
         defer _ = c.pthread_mutex_unlock(&term.lock);
@@ -218,9 +230,11 @@ fn reader(term: *Term) void {
     // The program has ended: its code, then one last record saying so on each
     // open stream, then the end of the terminal's own streams. The streams of
     // every terminal stay open, for the next.
-    var status: c_int = 0;
-    _ = c.waitpid(term.pid, &status, 0);
-    const code: i64 = if (status & 0x7f == 0) (status >> 8) & 0xff else 128 + (status & 0x7f);
+    const code: i64 = if (windows) pty_win.wait(term.pid) else code: {
+        var status: c_int = 0;
+        _ = c.waitpid(term.pid, &status, 0);
+        break :code if (status & 0x7f == 0) (status >> 8) & 0xff else 128 + (status & 0x7f);
+    };
     var subs: [max_subs]i64 = undefined;
     var spans: [max_subs]Span = undefined;
     var t: Tick = .{ .term = term.handle, .alive = false, .code = code };
@@ -254,6 +268,7 @@ fn reader(term: *Term) void {
 }
 
 fn nowNs() i64 {
+    if (windows) return pty_win.nowNs();
     // Zig's own timespec: musl's C headers leave struct timespec opaque.
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
@@ -382,15 +397,23 @@ fn spawnTerm(argv: []const []const u8, cols: u16, rows: u16, scrollback: usize) 
     for (argv, 0..) |a, i| cargv[i] = (try alloc.dupeSentinel(u8, a, 0)).ptr;
     cargv[argv.len] = null;
 
-    var ws: c.struct_winsize = .{ .ws_row = rows, .ws_col = cols, .ws_xpixel = 0, .ws_ypixel = 0 };
-    var fd: c_int = -1;
-    const pid = c.forkpty(&fd, null, null, &ws);
-    if (pid < 0) return error.ForkFailed;
-    if (pid == 0) {
-        _ = c.setenv("TERM", "xterm-256color", 1);
-        _ = c.execvp(cargv[0], @ptrCast(cargv.ptr));
-        c._exit(127);
-    }
+    var fd: Fd = undefined;
+    const pid = if (windows) pid: {
+        const p = try pty_win.spawn(alloc, argv, cols, rows);
+        fd = p.in;
+        break :pid p;
+    } else pid: {
+        var ws: c.struct_winsize = .{ .ws_row = rows, .ws_col = cols, .ws_xpixel = 0, .ws_ypixel = 0 };
+        fd = -1;
+        const pid = c.forkpty(&fd, null, null, &ws);
+        if (pid < 0) return error.ForkFailed;
+        if (pid == 0) {
+            _ = c.setenv("TERM", "xterm-256color", 1);
+            _ = c.execvp(cargv[0], @ptrCast(cargv.ptr));
+            c._exit(127);
+        }
+        break :pid pid;
+    };
 
     const term = try alloc.create(Term);
     term.* = .{ .t = undefined, .fmt = undefined, .fd = fd, .pid = pid, .lock = undefined, .cols = cols, .rows = rows };
@@ -826,6 +849,7 @@ fn resizeTerm(term: *Term, cols: u16, rows: u16) void {
         term.cols = cols;
         term.rows = rows;
     }
+    if (windows) return pty_win.resize(term.pid, cols, rows);
     var ws: c.struct_winsize = .{ .ws_row = rows, .ws_col = cols, .ws_xpixel = 0, .ws_ypixel = 0 };
     // TIOCSWINSZ is a macro translate-c cannot carry.
     const tiocswinsz: c_ulong = if (builtin.os.tag == .macos) 0x80087467 else 0x5414;
@@ -1032,8 +1056,13 @@ fn run(id: i64, r: V) void {
             const done = term.done;
             _ = c.pthread_mutex_unlock(&term.lock);
             if (done) break;
-            if (waited == 0) _ = c.kill(term.pid, c.SIGHUP);
-            if (waited == 200) _ = c.kill(term.pid, c.SIGKILL);
+            if (windows) {
+                if (waited == 0) pty_win.hangup(term.pid);
+                if (waited == 200) pty_win.kill(term.pid);
+            } else {
+                if (waited == 0) _ = c.kill(term.pid, c.SIGHUP);
+                if (waited == 200) _ = c.kill(term.pid, c.SIGKILL);
+            }
             if (waited > 400) return respondError(id, "the program would not end", s);
             _ = c.usleep(10_000);
         }
@@ -1044,7 +1073,7 @@ fn run(id: i64, r: V) void {
                 if (slot.* == term) slot.* = null;
             }
         }
-        _ = c.close(term.fd);
+        if (windows) pty_win.free(alloc, term.pid) else _ = c.close(term.fd);
         c.ghostty_formatter_free(term.fmt);
         c.ghostty_formatter_free(term.pfmt);
         if (term.enc != null) c.ghostty_key_encoder_free(term.enc);
@@ -1469,16 +1498,18 @@ pub fn main() void {
     _ = c.pthread_mutex_init(&all_lock, null);
     // A program that exits mid-write must not kill the plugin: with a handler
     // in place, the write fails with EPIPE instead. (SIG_IGN is a cast macro
-    // translate-c cannot carry.)
-    _ = c.signal(c.SIGPIPE, &ignoreSignal);
+    // translate-c cannot carry.) Windows has no SIGPIPE: the write fails there.
+    if (windows) stdout_fd = pty_win.stdout() else _ = c.signal(c.SIGPIPE, &ignoreSignal);
 
-    writeAll(1, "\x04json");
+    writeAll(stdout_fd, "\x04json");
 
     var pending: std.ArrayList(u8) = .empty;
     var buf: [65536]u8 = undefined;
     var said_hello = false;
     while (true) {
-        const n = c.read(0, &buf, buf.len);
+        // On Windows through ReadFile, as stdout is written, so no text mode
+        // changes a byte of the protocol.
+        const n = if (windows) pty_win.read(pty_win.stdin(), &buf) else c.read(0, &buf, buf.len);
         if (n <= 0) break;
         pending.appendSlice(alloc, buf[0..@intCast(n)]) catch @panic("oom");
         while (std.mem.indexOfScalar(u8, pending.items, '\n')) |nl| {

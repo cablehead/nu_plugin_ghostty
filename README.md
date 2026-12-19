@@ -73,7 +73,7 @@ http-nu --datastar-rocket --store ./store --plugin ./nu_plugin_ghostty 127.0.0.1
 
 ## Build
 
-Each [release](https://github.com/cablehead/nu_plugin_ghostty/releases) has the plugin built for macOS on Apple silicon, and static for Linux on x86_64 and aarch64, each with its sha256. A tag `v<version>` builds them as below (`.github/workflows/release.yml`). Every push and pull request to main builds the same three and runs [`scripts/smoke.nu`](scripts/smoke.nu) on each in Nushell (`.github/workflows/ci.yml`). There is no Windows build: the plugin starts programs with `forkpty`.
+Each [release](https://github.com/cablehead/nu_plugin_ghostty/releases) has the plugin built for macOS on Apple silicon, and static for Linux on x86_64 and aarch64, each with its sha256. A tag `v<version>` builds them as below (`.github/workflows/release.yml`). Every push and pull request to main builds the same three, and the plugin for Windows on x86_64, and runs [`scripts/smoke.nu`](scripts/smoke.nu) on each in Nushell (`.github/workflows/ci.yml`). Releases don't carry the Windows build yet.
 
 The build needs [Zig](https://ziglang.org/) 0.17.1 and [libghostty-vt](https://github.com/ghostty-org/ghostty) 1.0.1, built from Ghostty's source with [`vt-rows-dropped.patch`](vt-rows-dropped.patch). The patch adds the count of rows pushed out of the scrollback, which `base` comes from; libghostty-vt doesn't keep one yet. Build it, point `VT` at where it went, and add the plugin to Nushell with [`plugin add`](https://www.nushell.sh/book/plugins.html):
 
@@ -90,6 +90,13 @@ The build script, [`build.sh`](build.sh), builds for the machine it runs on, mac
 ```sh
 (cd ghostty && zig build -Demit-lib-vt -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl --prefix "$PWD/../vt-linux")
 VT=$PWD/vt-linux ZIG=path/to/zig TARGET=x86_64-linux-musl ./nu_plugin_ghostty/build.sh
+```
+
+For Windows, `TARGET=x86_64-windows-gnu` makes `nu_plugin_ghostty.exe`, from a Linux or macOS machine or from Git Bash on Windows. It needs Windows 10 1809 or later: each program runs on a pseudoconsole (ConPTY), [`pty_win.zig`](pty_win.zig). The console host built into Windows passes on fewer mouse modes than a Unix pty, so a program's mouse reporting may not get through.
+
+```sh
+(cd ghostty && zig build -Demit-lib-vt -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu --prefix "$PWD/../vt-windows")
+VT=$PWD/vt-windows ZIG=path/to/zig TARGET=x86_64-windows-gnu ./nu_plugin_ghostty/build.sh
 ```
 
 ## License
