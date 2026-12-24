@@ -1,0 +1,17 @@
+name: ci
+
+# Every push and pull request to main builds the release's four binaries and
+# runs scripts/smoke.nu on each (build.yml).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml

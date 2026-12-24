@@ -1,6 +1,6 @@
 # What ghostty open promises, checked against the plugin itself:
 #
-#   nu --plugins ./nu_plugin_ghostty tests/open.nu
+#   nu --no-config-file --plugins ./nu_plugin_ghostty scripts/open.nu
 
 use std/assert
 

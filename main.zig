@@ -4,7 +4,7 @@
 //   let t = ghostty open work [bash -l]    # the terminal named work, started when none runs
 //   "ls\r" | ghostty input $t
 //   ghostty window $t 0 30 --fp $fp        # {fp, top, total, base, gen, rows, cols, links, html} or {unchanged: true}
-//   ghostty changes $t                     # one record each time the program writes
+//   ghostty changes $t                     # a record after the program writes, at most 60 a second
 //   ghostty key $t ArrowUp --mods 4        # a browser key, encoded as the program asked
 //   "two\nlines" | ghostty paste $t        # bracketed when the program asked
 //   ghostty mouse $t press --button left --x 4 --y 2   # reported when the program asked
@@ -23,26 +23,37 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("c.zig");
 const keys = @import("keys.zig");
+const windows = builtin.os.tag == .windows;
+/// Windows has no forkpty: the program runs on a pseudoconsole instead.
+const pty_win = @import("pty_win.zig");
 
 /// The nushell minor versions whose plugin messages this speaks. The plugin
 /// answers the engine's Hello with the engine's own version when its minor
 /// is one of these, and with the first otherwise, which nushell refuses.
 const nu_minors = [_][]const u8{ "0.117.", "0.116." };
-const plugin_version = "0.1.0";
+const plugin_version = "0.3.0";
 const alloc = std.heap.c_allocator;
 
 // ---------------------------------------------------------------- output
 
 var out_lock: c.pthread_mutex_t = undefined;
 
+/// What output goes to: a file descriptor, or a handle on Windows, where a
+/// terminal's is its program's input pipe.
+const Fd = if (windows) pty_win.HANDLE else c_int;
+/// nushell's end of the protocol. On Windows it is written with WriteFile,
+/// so no text mode turns a newline into CRLF.
+var stdout_fd: Fd = if (windows) undefined else 1;
+
 fn send(msg: []const u8) void {
     _ = c.pthread_mutex_lock(&out_lock);
     defer _ = c.pthread_mutex_unlock(&out_lock);
-    writeAll(1, msg);
-    writeAll(1, "\n");
+    writeAll(stdout_fd, msg);
+    writeAll(stdout_fd, "\n");
 }
 
-fn writeAll(fd: c_int, bytes: []const u8) void {
+fn writeAll(fd: Fd, bytes: []const u8) void {
+    if (windows) return pty_win.writeAll(fd, bytes);
     var off: usize = 0;
     while (off < bytes.len) {
         const n = c.write(fd, bytes.ptr + off, bytes.len - off);
@@ -144,9 +155,16 @@ const Term = struct {
     pfmt: c.GhosttyFormatter = null,
     enc: c.GhosttyKeyEncoder = null,
     menc: c.GhosttyMouseEncoder = null,
-    fd: c_int,
-    pid: c.pid_t,
+    fd: Fd,
+    /// on Windows, the pseudoconsole and its program
+    pid: if (windows) *pty_win.Pty else c.pid_t,
     lock: c.pthread_mutex_t,
+    /// signalled by the reader on each write, and when it stops reading
+    wrote: c.pthread_cond_t = undefined,
+    /// the reader has read the program's last output
+    read_done: bool = false,
+    /// reports the writes on the terminal's streams, paced (see `pacer`)
+    pacer_thread: ?std.Thread = null,
     /// the name `ghostty open` keeps it by
     name: []const u8 = "",
     /// when its program started, in milliseconds since 1970. No two programs
@@ -173,8 +191,8 @@ var terms: [max_terms]?*Term = @splat(null);
 var terms_lock: c.pthread_mutex_t = undefined;
 var next_stream: i64 = 1;
 var last_started: i64 = 0;
-/// `ghostty changes --all`: streams that hear every terminal, one record per
-/// write tagged with its terminal, and a last one when it ends. 0 when free.
+/// `ghostty changes --all`: streams that hear every terminal, a record after
+/// the program writes, tagged with its terminal, and a last one when it ends. 0 when free.
 var all_subs: [max_subs]i64 = @splat(0);
 var all_spans: [max_subs]Span = undefined;
 var all_lock: c.pthread_mutex_t = undefined;
@@ -199,32 +217,29 @@ fn onWritePty(_: c.GhosttyTerminal, userdata: ?*anyopaque, data: [*c]const u8, l
 fn reader(term: *Term) void {
     var buf: [65536]u8 = undefined;
     while (true) {
-        const n = c.read(term.fd, &buf, buf.len);
+        const n = if (windows) pty_win.readOutput(term.pid, &buf) else c.read(term.fd, &buf, buf.len);
         if (n <= 0) break;
-        var subs: [max_subs]i64 = undefined;
-        var t: Tick = .{ .term = term.name, .started = term.started, .alive = true };
-        {
-            _ = c.pthread_mutex_lock(&term.lock);
-            defer _ = c.pthread_mutex_unlock(&term.lock);
-            c.ghostty_terminal_vt_write(term.t, &buf, @intCast(n));
-            term.seq += 1;
-            t.seq = term.seq;
-            subs = term.subs;
-            _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, &t.total);
-            t.base = rowBase(term);
-            t.rows = term.rows;
-        }
-        for (subs, 0..) |sid, i| {
-            if (sid != 0) sendTick(sid, t, term.sub_span[i], false);
-        }
-        sendAll(t);
+        _ = c.pthread_mutex_lock(&term.lock);
+        defer _ = c.pthread_mutex_unlock(&term.lock);
+        c.ghostty_terminal_vt_write(term.t, &buf, @intCast(n));
+        term.seq += 1;
+        _ = c.pthread_cond_signal(&term.wrote);
     }
+    _ = c.pthread_mutex_lock(&term.lock);
+    term.read_done = true;
+    _ = c.pthread_cond_signal(&term.wrote);
+    _ = c.pthread_mutex_unlock(&term.lock);
+    // The pacer's last record goes out before the one that says the program
+    // has ended.
+    if (term.pacer_thread) |th| th.join();
     // The program has ended: its code, then one last record saying so on each
     // open stream, then the end of the terminal's own streams. The streams of
     // every terminal stay open, for the next.
-    var status: c_int = 0;
-    _ = c.waitpid(term.pid, &status, 0);
-    const code: i64 = if (status & 0x7f == 0) (status >> 8) & 0xff else 128 + (status & 0x7f);
+    const code: i64 = if (windows) pty_win.wait(term.pid) else code: {
+        var status: c_int = 0;
+        _ = c.waitpid(term.pid, &status, 0);
+        break :code if (status & 0x7f == 0) (status >> 8) & 0xff else 128 + (status & 0x7f);
+    };
     var subs: [max_subs]i64 = undefined;
     var spans: [max_subs]Span = undefined;
     var t: Tick = .{ .term = term.name, .started = term.started, .alive = false, .code = code };
@@ -255,6 +270,73 @@ fn reader(term: *Term) void {
     _ = c.pthread_mutex_lock(&term.lock);
     term.done = true;
     _ = c.pthread_mutex_unlock(&term.lock);
+}
+
+fn nowNs() i64 {
+    if (windows) return pty_win.nowNs();
+    // Zig's own timespec: musl's C headers leave struct timespec opaque.
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+fn sleepNs(ns: i64) void {
+    if (ns > 0) _ = c.usleep(@intCast(@divTrunc(ns + 999, 1000)));
+}
+
+/// A record goes out no sooner than this after the last one started, so a
+/// burst of writes (a build log, `cat` of a long file) is about 60 records a
+/// second, not one per write.
+const pace_ns: i64 = 16 * std.time.ns_per_ms;
+/// After a quiet spell, the first write waits this long, so a line and the
+/// newline that the pty hands over as a second read go out as one record.
+const settle_ns: i64 = 1 * std.time.ns_per_ms;
+/// While the program marks a redraw as in progress (synchronized output,
+/// mode 2026), no record goes out, so a page never draws half a screen; for
+/// at most this long, so a program that never ends the redraw can't stall it.
+const sync_max_ns: i64 = 150 * std.time.ns_per_ms;
+
+/// Reports the terminal's writes on its streams: at most one record per
+/// `pace_ns`, always one after the last write. Ends when the reader does.
+fn pacer(term: *Term) void {
+    var sent: i64 = 0;
+    var last_start: i64 = nowNs() - pace_ns;
+    while (true) {
+        {
+            _ = c.pthread_mutex_lock(&term.lock);
+            defer _ = c.pthread_mutex_unlock(&term.lock);
+            while (term.seq == sent and !term.read_done) _ = c.pthread_cond_wait(&term.wrote, &term.lock);
+            if (term.seq == sent) return;
+        }
+        sleepNs(@max(last_start + pace_ns - nowNs(), settle_ns));
+        const hold_end = nowNs() + sync_max_ns;
+        while (nowNs() < hold_end) {
+            _ = c.pthread_mutex_lock(&term.lock);
+            const syncing = modeOn(term, c.GHOSTTY_MODE_SYNCHRONIZED_OUTPUT) and !term.read_done;
+            _ = c.pthread_mutex_unlock(&term.lock);
+            if (!syncing) break;
+            sleepNs(settle_ns);
+        }
+        last_start = nowNs();
+        var subs: [max_subs]i64 = undefined;
+        var spans: [max_subs]Span = undefined;
+        var t: Tick = .{ .term = term.name, .started = term.started, .alive = true };
+        {
+            _ = c.pthread_mutex_lock(&term.lock);
+            defer _ = c.pthread_mutex_unlock(&term.lock);
+            sent = term.seq;
+            t.seq = term.seq;
+            subs = term.subs;
+            spans = term.sub_span;
+            _ = c.ghostty_terminal_get(term.t, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS, &t.total);
+            t.base = rowBase(term);
+            t.rows = term.rows;
+        }
+        for (subs, 0..) |sid, i| {
+            if (sid != 0) sendTick(sid, t, spans[i], false);
+        }
+        sendAll(t);
+    }
 }
 
 /// One record on a changes stream: {started, seq, total, base, gen, rows,
@@ -322,19 +404,28 @@ fn spawnTerm(name: []const u8, argv: []const []const u8, cols: u16, rows: u16, s
     for (argv, 0..) |a, i| cargv[i] = (try alloc.dupeSentinel(u8, a, 0)).ptr;
     cargv[argv.len] = null;
 
-    var ws: c.struct_winsize = .{ .ws_row = rows, .ws_col = cols, .ws_xpixel = 0, .ws_ypixel = 0 };
-    var fd: c_int = -1;
-    const pid = c.forkpty(&fd, null, null, &ws);
-    if (pid < 0) return error.ForkFailed;
-    if (pid == 0) {
-        _ = c.setenv("TERM", "xterm-256color", 1);
-        _ = c.execvp(cargv[0], @ptrCast(cargv.ptr));
-        c._exit(127);
-    }
+    var fd: Fd = undefined;
+    const pid = if (windows) pid: {
+        const p = try pty_win.spawn(alloc, argv, cols, rows);
+        fd = p.in;
+        break :pid p;
+    } else pid: {
+        var ws: c.struct_winsize = .{ .ws_row = rows, .ws_col = cols, .ws_xpixel = 0, .ws_ypixel = 0 };
+        fd = -1;
+        const pid = c.forkpty(&fd, null, null, &ws);
+        if (pid < 0) return error.ForkFailed;
+        if (pid == 0) {
+            _ = c.setenv("TERM", "xterm-256color", 1);
+            _ = c.execvp(cargv[0], @ptrCast(cargv.ptr));
+            c._exit(127);
+        }
+        break :pid pid;
+    };
 
     const term = try alloc.create(Term);
     term.* = .{ .t = undefined, .fmt = undefined, .fd = fd, .pid = pid, .lock = undefined, .cols = cols, .rows = rows };
     _ = c.pthread_mutex_init(&term.lock, null);
+    _ = c.pthread_cond_init(&term.wrote, null);
     if (c.ghostty_terminal_new(null, &term.t, cols, rows) != c.GHOSTTY_SUCCESS) return error.TerminalFailed;
     // libghostty keeps 10,000 bytes of history by default, a few hundred
     // rows. Lift the byte limit, so --scrollback's line count is the limit.
@@ -363,6 +454,7 @@ fn spawnTerm(name: []const u8, argv: []const []const u8, cols: u16, rows: u16, s
             term.started = last_started;
             term.name = try alloc.dupe(u8, name);
             slot.* = term;
+            term.pacer_thread = try std.Thread.spawn(.{}, pacer, .{term});
             const th = try std.Thread.spawn(.{}, reader, .{term});
             th.detach();
             return;
@@ -767,6 +859,7 @@ fn resizeTerm(term: *Term, cols: u16, rows: u16) void {
         term.cols = cols;
         term.rows = rows;
     }
+    if (windows) return pty_win.resize(term.pid, cols, rows);
     var ws: c.struct_winsize = .{ .ws_row = rows, .ws_col = cols, .ws_xpixel = 0, .ws_ypixel = 0 };
     // TIOCSWINSZ is a macro translate-c cannot carry.
     const tiocswinsz: c_ulong = if (builtin.os.tag == .macos) 0x80087467 else 0x5414;
@@ -883,8 +976,13 @@ fn closeTerm(term: *Term) !void {
         const done = term.done;
         _ = c.pthread_mutex_unlock(&term.lock);
         if (done) break;
-        if (waited == 0) _ = c.kill(term.pid, c.SIGHUP);
-        if (waited == 200) _ = c.kill(term.pid, c.SIGKILL);
+        if (windows) {
+            if (waited == 0) pty_win.hangup(term.pid);
+            if (waited == 200) pty_win.kill(term.pid);
+        } else {
+            if (waited == 0) _ = c.kill(term.pid, c.SIGHUP);
+            if (waited == 200) _ = c.kill(term.pid, c.SIGKILL);
+        }
         if (waited > 400) return error.WouldNotEnd;
         _ = c.usleep(10_000);
     }
@@ -895,7 +993,7 @@ fn closeTerm(term: *Term) !void {
             if (slot.* == term) slot.* = null;
         }
     }
-    _ = c.close(term.fd);
+    if (windows) pty_win.free(alloc, term.pid) else _ = c.close(term.fd);
     c.ghostty_formatter_free(term.fmt);
     c.ghostty_formatter_free(term.pfmt);
     if (term.enc != null) c.ghostty_key_encoder_free(term.enc);
@@ -1317,7 +1415,7 @@ const signatures =
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"},
     \\  {"long":"fp","short":null,"arg":"String","required":false,"desc":"the fp of the window you have"}],
     \\ "input_output_types":[["Nothing",{"Record":[]}]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
-    \\{"sig":{"name":"ghostty changes","description":"A stream with one record each time the program writes ({started, seq, total, base, gen, rows, alive: true}), and a last one when it ends ({alive: false, code}).","extra_description":"With --all and no name: every terminal's changes on one stream, ones opened later included, each record with its terminal's name as `term`. The stream stays open as terminals come and go.","search_terms":[],
+    \\{"sig":{"name":"ghostty changes","description":"A stream with a record after the program writes ({started, seq, total, base, gen, rows, alive: true}), at most one every 16 ms, and none while the program marks a redraw as in progress (for up to 150 ms), and a last one when it ends ({alive: false, code}).","extra_description":"With --all and no name: every terminal's changes on one stream, ones opened later included, each record with its terminal's name as `term`. The stream stays open as terminals come and go.","search_terms":[],
     \\ "required_positional":[],"optional_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"String"}],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"},
     \\  {"long":"all","short":null,"arg":null,"required":false,"desc":"every terminal, on one stream"}],
@@ -1434,16 +1532,18 @@ pub fn main() void {
     _ = c.pthread_mutex_init(&all_lock, null);
     // A program that exits mid-write must not kill the plugin: with a handler
     // in place, the write fails with EPIPE instead. (SIG_IGN is a cast macro
-    // translate-c cannot carry.)
-    _ = c.signal(c.SIGPIPE, &ignoreSignal);
+    // translate-c cannot carry.) Windows has no SIGPIPE: the write fails there.
+    if (windows) stdout_fd = pty_win.stdout() else _ = c.signal(c.SIGPIPE, &ignoreSignal);
 
-    writeAll(1, "\x04json");
+    writeAll(stdout_fd, "\x04json");
 
     var pending: std.ArrayList(u8) = .empty;
     var buf: [65536]u8 = undefined;
     var said_hello = false;
     while (true) {
-        const n = c.read(0, &buf, buf.len);
+        // On Windows through ReadFile, as stdout is written, so no text mode
+        // changes a byte of the protocol.
+        const n = if (windows) pty_win.read(pty_win.stdin(), &buf) else c.read(0, &buf, buf.len);
         if (n <= 0) break;
         pending.appendSlice(alloc, buf[0..@intCast(n)]) catch @panic("oom");
         while (std.mem.indexOfScalar(u8, pending.items, '\n')) |nl| {
