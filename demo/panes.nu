@@ -4,13 +4,14 @@
 #
 #   http-nu --datastar-rocket --store ./store --plugin ./nu_plugin_ghostty 127.0.0.1:3015 demo/panes.nu
 #
-# The layout lives in the store, with each pane's terminal handle beside it.
-# The terminals live in the plugin, so a restart spawns every pane again.
+# The layout lives in the store. The terminals live in the plugin, each opened
+# by its pane's name, so nothing about them is stored: a restart opens every
+# pane again, which starts the ones the plugin no longer has.
 # Each pane runs nu if it is on PATH, else the default shell ($SHELL);
 # GHX_PANE_CMD overrides both.
 #
 # One connection carries every terminal: /sse follows `ghostty changes --all`,
-# which hears terminals spawned after it opened too, and names each tick's
+# which hears terminals opened after it too, and names each tick's
 # pane. The page hands each tick to its pane's element. A tick from a pane the
 # page doesn't show, or the last tick of a pane it does, means the layout
 # moved: the page fetches /strip again. So a pane opened or closed in one
@@ -49,36 +50,24 @@ def next-n [] {
   $n
 }
 
-# A pane's terminal: spawned, and its handle kept beside the layout.
-def spawn-pane [pid: string] {
-  let h = (ghostty spawn $pane_cmd --cols 100 --rows 30 --scrollback 100000)
-  null | .append $"pane-($pid).term" --ttl last:1 --meta {h: $h} | ignore
-  $h
-}
-
-def handle-of [pid: string] {
-  let f = .last $"pane-($pid).term"
-  if $f == null { null } else { $f.meta.h }
-}
-
-# Which pane each terminal handle is, for the panes in the layout.
-def pane-map [] {
-  layout | get columns | each {|c| $c.panes } | flatten
-  | reduce --fold {} {|pid, acc| let h = (handle-of $pid); if $h == null { $acc } else { $acc | insert ($h | into string) $pid } }
+# A pane's terminal, by the pane's name.
+def open-pane [pid: string] {
+  ghostty open $pid $pane_cmd --cols 100 --rows 30 --scrollback 100000 | ignore
 }
 
 def all-panes [l: record] { $l.columns | each {|c| $c.panes } | flatten }
+def has-pane [pid: string] { $pid in (all-panes (layout)) }
 
-# At start: one pane if there are none, else every pane spawned again, as
-# the plugin's terminals did not survive the restart.
+# At start: one pane if there are none, else every pane opened again. One
+# whose program still runs, as under nu-plugin-server, is kept as it is.
 def ensure-panes [] {
   let l = layout
   if ($l.columns | is-empty) {
     let n = (next-n)
-    spawn-pane $"p($n)" | ignore
+    open-pane $"p($n)"
     save-layout {columns: [{id: $"c($n)", panes: [$"p($n)"]}]}
   } else {
-    all-panes $l | each {|pid| spawn-pane $pid } | ignore
+    all-panes $l | each {|pid| open-pane $pid } | ignore
   }
 }
 
@@ -134,22 +123,15 @@ def status [code: int] { metadata set { merge {'http.response': {status: $code}}
   let body = $in
   let parts = $req.path | split row "/" | where {|p| $p != "" }
   match $parts {
-    [] => { page ((all-panes (layout) | get 0 | handle-of $in) | ghostty palette) }
+    [] => { page (ghostty palette (all-panes (layout) | get 0)) }
     ["strip"] => { strip-html }
     ["panes.js"] => { open --raw $PAGE_JS | metadata set { merge {'http.response': {headers: {content-type: "text/javascript"}}} } }
     ["panes.css"] => { open --raw $PAGE_CSS | metadata set { merge {'http.response': {headers: {content-type: "text/css"}}} } }
     ["sse"] => {
-      # Every terminal's ticks, each named for its pane. A handle the map
-      # doesn't know (a pane opened since) reloads it from the store.
+      # Every terminal's ticks, each named for its pane, which is the
+      # terminal's name.
       ghostty changes --all
-      | generate {|t, m = {}|
-        let key = $t.term | into string
-        let m = if $key in $m { $m } else { pane-map }
-        let pid = $m | get -o $key
-        if $pid == null { {next: $m} } else {
-          {out: {event: "tick", data: ($t | reject term | insert pane $pid | to json -r)}, next: $m}
-        }
-      }
+      | each {|t| {event: "tick", data: ($t | rename --column {term: pane} | to json -r)} }
       | to sse
     }
     ["pane" "new-column"] => {
@@ -160,7 +142,7 @@ def status [code: int] { metadata set { merge {'http.response': {status: $code}}
       let cols = if $at == null { $l.columns | append $col } else { ($l.columns | take ($at + 1)) | append $col | append ($l.columns | skip ($at + 1)) }
       # The layout first, then the terminal: its first tick finds the pane.
       save-layout {columns: $cols}
-      spawn-pane $"p($n)" | ignore
+      open-pane $"p($n)"
       {pane: $"p($n)"} | json-resp
     }
     ["pane" "split"] => {
@@ -174,7 +156,7 @@ def status [code: int] { metadata set { merge {'http.response': {status: $code}}
         } else { $c }
       }
       save-layout {columns: $cols}
-      spawn-pane $pid | ignore
+      open-pane $pid
       {pane: $pid} | json-resp
     }
     ["pane" "close"] => {
@@ -182,32 +164,28 @@ def status [code: int] { metadata set { merge {'http.response': {status: $code}}
       let l = layout
       let cols = $l.columns | each {|c| $c | update panes ($c.panes | where {|p| $p != $pid }) } | where {|c| $c.panes | is-not-empty }
       save-layout {columns: $cols}
-      let h = (handle-of $pid)
       # The layout first: the terminal's last tick then tells every page
       # the pane has gone.
-      if $h != null { try { $h | ghostty close } }
-      null | .append $"pane-($pid).term" --ttl last:1 --meta {h: null} | ignore
+      try { ghostty close $pid }
       {closed: $pid} | json-resp
     }
     ["t" $pid "win"] => {
-      let h = (handle-of $pid)
-      if $h == null { "no such pane" | status 404 } else {
+      if not (has-pane $pid) { "no such pane" | status 404 } else {
         let q = $req.query
-        $h | ghostty window ($q.top? | default 0 | into int) ($q.h? | default 30 | into int) --fp ($q.fp? | default "") | json-resp
+        ghostty window $pid ($q.top? | default 0 | into int) ($q.h? | default 30 | into int) --fp ($q.fp? | default "") | json-resp
       }
     }
     ["t" $pid "input"] => {
-      let h = (handle-of $pid)
-      if $h == null { "no such pane" | status 404 } else {
+      if not (has-pane $pid) { "no such pane" | status 404 } else {
         $body | into string | lines | where {|l| $l != "" } | each {|l|
           let f = ($l | from json)
           match $f.t {
-            "key" => { $h | ghostty key $f.code --text ($f.key? | default "") --mods ($f.mods? | default 0) }
-            "text" => { $h | ghostty input $f.s }
-            "paste" => { $h | ghostty paste $f.s }
-            "resize" => { $h | ghostty resize $f.cols $f.rows }
-            "mouse" => { $h | ghostty mouse $f.kind --button ($f.button? | default "") --x $f.x --y $f.y --mods ($f.mods? | default 0) }
-            "focus" => { $h | ghostty focus $f.on }
+            "key" => { ghostty key $pid $f.code --text ($f.key? | default "") --mods ($f.mods? | default 0) }
+            "text" => { $f.s | ghostty input $pid }
+            "paste" => { $f.s | ghostty paste $pid }
+            "resize" => { ghostty resize $pid $f.cols $f.rows }
+            "mouse" => { ghostty mouse $pid $f.kind --button ($f.button? | default "") --x $f.x --y $f.y --mods ($f.mods? | default 0) }
+            "focus" => { ghostty focus $pid $f.on }
             _ => null
           }
         } | ignore

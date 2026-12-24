@@ -25,23 +25,25 @@ The element listens for ticks on `{src}/live`, asks `{src}/win` for rows, and po
 [http-nu](https://github.com/cablehead/http-nu) serves those addresses by calling the plugin's commands from [Nushell](https://www.nushell.sh/). [`demo/term.nu`](demo/term.nu) is a whole server for one terminal.
 
 ```nu
-ghostty spawn [bash -l] --cols 100 --rows 30   # start a program; returns its handle
-$t | ghostty input "ls\r"                      # type text into it
-$t | ghostty key ArrowUp --mods 4              # a key, as a browser names it
-$t | ghostty paste "two\nlines"                # paste, bracketed if the program asked for that
-$t | ghostty resize 120 40
-$t | ghostty mouse press --button left --x 4 --y 2
-$t | ghostty focus true
-$t | ghostty window 1200 30                    # rows from 1200, as HTML: {fp, top, total, base, gen, rows, cols, links, html}
-$t | ghostty window 1200 30 --fp $fp           # {unchanged: true} if nothing changed
-$t | ghostty changes                           # the ticks: a record each time the program writes
-$t | ghostty palette                           # the <style> block the HTML's colours refer to
-$t | ghostty info                              # {total, base, gen, rows, cols, seq, alive}, and the exit code once it ends
-$t | ghostty close                             # end the program; its handle is never used again
-ghostty changes --all                          # every terminal's ticks on a single stream
+let t = ghostty open work [bash -l]            # the terminal named work, started if none runs; returns the name
+"ls\r" | ghostty input $t                      # type text into it
+ghostty key $t ArrowUp --mods 4                # a key, as a browser names it
+"two\nlines" | ghostty paste $t                # paste, bracketed if the program asked for that
+ghostty resize $t 120 40
+ghostty mouse $t press --button left --x 4 --y 2
+ghostty focus $t true
+ghostty window $t 1200 30                      # rows from 1200, as HTML: {fp, top, total, base, gen, rows, cols, links, html}
+ghostty window $t 1200 30 --fp $fp             # {unchanged: true} if nothing changed
+ghostty changes $t                             # the ticks: a record each time the program writes
+ghostty palette $t                             # the <style> block the HTML's colours refer to
+ghostty info $t                                # {started, total, base, gen, rows, cols, seq, alive}, and the exit code once it ends
+ghostty close $t                               # end the program, and free its name
+ghostty changes --all                          # every terminal's ticks on a single stream, each with its name as `term`
 ghostty assets                                 # the page's files built into the plugin: [ghostty-term.js ghostty-term.css]
 ghostty asset ghostty-term.js                  # one of them, as text, to serve
 ```
+
+A terminal is its name, so a server has nothing to save about it: it opens the name again after a restart, and names it in every command. While the terminal's program runs, `ghostty open` gives it back as it is, with its text, its size and its program, whatever command and size are asked for. Once the program has ended, its rows stay to read, and the next `ghostty open` starts a new program under the name. `started`, in `ghostty info` and in each tick, is when the program started, in milliseconds since 1970. A new program has a later one, even in a plugin that has itself been started again, so a page that finds it changed drops the rows it holds.
 
 Row 0 is the oldest line kept. A terminal keeps 10,000 lines of scrollback unless you pass `--scrollback`. Once that is full, each new line pushes the oldest out and every row's number drops by one. `base` counts the rows pushed out, so row `i` has the id `base + i` for as long as it exists, and a page scrolled back can stay on the same rows while the output pours on. Ids compare only within one `gen`, which changes when the rows are numbered afresh: a resize that rewraps them, a reset, or a switch to or from the alternate screen. The ticks carry `base` and `gen` too. Mouse and focus reports reach the program only when it asked for them, as in any terminal.
 
@@ -84,6 +86,12 @@ The build script, [`build.sh`](build.sh), builds for the machine it runs on, mac
 ```sh
 (cd ghostty && zig build -Demit-lib-vt -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl --prefix "$PWD/../vt-linux")
 VT=$PWD/vt-linux ZIG=path/to/zig TARGET=x86_64-linux-musl ./nu_plugin_ghostty/build.sh
+```
+
+The tests check the built plugin's commands, in the Nushell it is built for:
+
+```sh
+nu --plugins ./nu_plugin_ghostty tests/open.nu
 ```
 
 ## License

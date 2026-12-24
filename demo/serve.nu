@@ -13,7 +13,7 @@ const ROW = 18     # px per row; the CSS below sets the same line-height
 const HEIGHT = 30  # rows in view
 
 let cmd = ($env.GHX_CMD? | default 'for i in $(seq 1 3000); do printf "\033[3%dmline %d\033[0m of the scrollback\n" $((i % 7 + 1)) $i; done; exec bash --norc --noprofile')
-let t = (ghostty spawn [bash -c $cmd] --cols 100 --rows $HEIGHT)
+let t = (ghostty open demo [bash -c $cmd] --cols 100 --rows $HEIGHT)
 
 def page [palette: string] {
   let signals = {top: 0, fp: "", total: 0, seq: 0, follow: true} | to json -r
@@ -42,16 +42,16 @@ body { margin: 0; background: #1d1f21; color: #c5c8c6; font: 14px/($ROW)px ui-mo
 
 {|req|
   match $req.path {
-    "/" => { page ($t | ghostty palette) }
+    "/" => { page (ghostty palette $t) }
     "/live" => {
-      $t | ghostty changes | each {|c| {seq: $c.seq} | to datastar-patch-signals } | to sse
+      ghostty changes $t | each {|c| {seq: $c.seq} | to datastar-patch-signals } | to sse
     }
     "/win" => {
       let s = ("" | from datastar-signals $req)
-      let info = ($t | ghostty info)
+      let info = (ghostty info $t)
       # following: the window is the last screenful, wherever the page thinks it is
       let top = if ($s.follow? | default true) { [($info.total - $HEIGHT) 0] | math max } else { $s.top? | default 0 }
-      let w = ($t | ghostty window $top $HEIGHT --fp ($s.fp? | default ""))
+      let w = (ghostty window $t $top $HEIGHT --fp ($s.fp? | default ""))
       if ($w.unchanged? | default false) {
         [] | to sse
       } else {
