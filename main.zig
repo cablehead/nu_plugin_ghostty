@@ -149,6 +149,8 @@ const Term = struct {
     /// the handle `ghostty spawn` returned: never reused, so a page that
     /// still names a closed terminal gets "no such terminal", not another one
     handle: i64 = 0,
+    /// the name `ghostty open` keeps it by, empty for one from `ghostty spawn`
+    name: []const u8 = "",
     seq: i64 = 0,
     alive: bool = true,
     /// the reader thread has finished and will not touch the terminal again,
@@ -180,6 +182,16 @@ fn getTerm(h: i64) ?*Term {
     for (terms) |maybe| {
         const t = maybe orelse continue;
         if (t.handle == h) return t;
+    }
+    return null;
+}
+
+fn getNamed(name: []const u8) ?*Term {
+    _ = c.pthread_mutex_lock(&terms_lock);
+    defer _ = c.pthread_mutex_unlock(&terms_lock);
+    for (terms) |maybe| {
+        const t = maybe orelse continue;
+        if (name.len > 0 and std.mem.eql(u8, t.name, name)) return t;
     }
     return null;
 }
@@ -309,7 +321,7 @@ fn sendAll(t: Tick) void {
     }
 }
 
-fn spawnTerm(argv: []const []const u8, cols: u16, rows: u16, scrollback: usize) !i64 {
+fn spawnTerm(name: []const u8, argv: []const []const u8, cols: u16, rows: u16, scrollback: usize) !i64 {
     // Everything the child needs is built before the fork.
     const cargv = try alloc.alloc([*c]u8, argv.len + 1);
     for (argv, 0..) |a, i| cargv[i] = (try alloc.dupeSentinel(u8, a, 0)).ptr;
@@ -352,6 +364,7 @@ fn spawnTerm(argv: []const []const u8, cols: u16, rows: u16, scrollback: usize) 
         if (slot.* == null) {
             term.handle = next_handle;
             next_handle += 1;
+            term.name = try alloc.dupe(u8, name);
             slot.* = term;
             const th = try std.Thread.spawn(.{}, reader, .{term});
             th.detach();
@@ -858,11 +871,51 @@ fn headSpan(call: V) Span {
     return .{ .start = if (s == .integer) s.integer else 0, .end = if (e == .integer) e.integer else 0 };
 }
 
-/// The handle piped in: `$t | ghostty window ...`.
-fn inputHandle(input: V) ?i64 {
+/// The terminal a command names in its first argument: a name from `ghostty
+/// open`, or a handle from `ghostty spawn`.
+fn argTerm(call: V) ?*Term {
+    const p = positional(call, 0) orelse return null;
+    if (nuStr(p)) |name| return getNamed(name);
+    if (nuInt(p)) |h| return getTerm(h);
+    return null;
+}
+
+/// Text piped in, for `ghostty input` and `ghostty paste`.
+fn inputText(input: V) ?[]const u8 {
     const val = field(input, "Value") orelse return null;
     if (val != .array or val.array.items.len < 1) return null;
-    return nuInt(val.array.items[0]);
+    return nuStr(val.array.items[0]);
+}
+
+/// End a terminal's program and free it; see `ghostty close`.
+fn closeTerm(term: *Term) !void {
+    var waited: u32 = 0;
+    while (true) : (waited += 1) {
+        _ = c.pthread_mutex_lock(&term.lock);
+        const done = term.done;
+        _ = c.pthread_mutex_unlock(&term.lock);
+        if (done) break;
+        if (waited == 0) _ = c.kill(term.pid, c.SIGHUP);
+        if (waited == 200) _ = c.kill(term.pid, c.SIGKILL);
+        if (waited > 400) return error.WouldNotEnd;
+        _ = c.usleep(10_000);
+    }
+    {
+        _ = c.pthread_mutex_lock(&terms_lock);
+        defer _ = c.pthread_mutex_unlock(&terms_lock);
+        for (&terms) |*slot| {
+            if (slot.* == term) slot.* = null;
+        }
+    }
+    _ = c.close(term.fd);
+    c.ghostty_formatter_free(term.fmt);
+    c.ghostty_formatter_free(term.pfmt);
+    if (term.enc != null) c.ghostty_key_encoder_free(term.enc);
+    if (term.menc != null) c.ghostty_mouse_encoder_free(term.menc);
+    c.ghostty_terminal_free(term.t);
+    _ = c.pthread_mutex_destroy(&term.lock);
+    alloc.free(term.name);
+    alloc.destroy(term);
 }
 
 fn run(id: i64, r: V) void {
@@ -872,10 +925,30 @@ fn run(id: i64, r: V) void {
     const input = field(r, "input") orelse V{ .null = {} };
     const s = headSpan(call);
 
-    if (std.mem.eql(u8, name, "ghostty spawn")) {
+    // `open` gives the terminal kept by a name while its program runs, and
+    // otherwise starts one under it, in place of one whose program ended.
+    const opening = std.mem.eql(u8, name, "ghostty open");
+    if (opening or std.mem.eql(u8, name, "ghostty spawn")) {
+        const at: usize = if (opening) 1 else 0;
+        const label = if (opening) (if (positional(call, 0)) |p| nuStr(p) else null) orelse return respondError(id, "name the terminal, such as quake", s) else "";
+        if (opening) {
+            if (label.len == 0) return respondError(id, "name the terminal, such as quake", s);
+            if (getNamed(label)) |term| {
+                _ = c.pthread_mutex_lock(&term.lock);
+                const alive = term.alive;
+                _ = c.pthread_mutex_unlock(&term.lock);
+                if (alive) {
+                    var j: J = .{};
+                    defer j.deinit();
+                    strV(&j, label, s);
+                    return respondValue(id, j.buf.items);
+                }
+                closeTerm(term) catch return respondError(id, "the program would not end", s);
+            }
+        }
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(alloc);
-        const list = (if (positional(call, 0)) |p| field(p, "List") else null) orelse return respondError(id, "give the command as a list, such as [bash -l]", s);
+        const list = (if (positional(call, at)) |p| field(p, "List") else null) orelse return respondError(id, "give the command as a list, such as [bash -l]", s);
         const vals = field(list, "vals") orelse return respondError(id, "give the command as a list, such as [bash -l]", s);
         if (vals != .array) return respondError(id, "give the command as a list, such as [bash -l]", s);
         for (vals.array.items) |p| {
@@ -886,10 +959,10 @@ fn run(id: i64, r: V) void {
         const cols: u16 = @intCast(std.math.clamp(if (named(call, "cols")) |v| nuInt(v) orelse 100 else 100, 2, 1000));
         const rows: u16 = @intCast(std.math.clamp(if (named(call, "rows")) |v| nuInt(v) orelse 30 else 30, 2, 500));
         const sb: usize = @intCast(std.math.clamp(if (named(call, "scrollback")) |v| nuInt(v) orelse 10000 else 10000, 0, 10_000_000));
-        const h = spawnTerm(argv.items, cols, rows, sb) catch |e| return respondError(id, @errorName(e), s);
+        const h = spawnTerm(label, argv.items, cols, rows, sb) catch |e| return respondError(id, @errorName(e), s);
         var j: J = .{};
         defer j.deinit();
-        intV(&j, h, s);
+        if (opening) strV(&j, label, s) else intV(&j, h, s);
         return respondValue(id, j.buf.items);
     }
 
@@ -949,51 +1022,26 @@ fn run(id: i64, r: V) void {
         return respondError(id, names.buf.items, s);
     }
 
-    const h = inputHandle(input) orelse return respondError(id, "pipe in a handle from ghostty spawn", s);
-    const term = getTerm(h) orelse return respondError(id, "no such terminal", s);
+    if (positional(call, 0) == null) return respondError(id, "name the terminal, as ghostty open was given it", s);
+    const term = argTerm(call) orelse return respondError(id, "no such terminal", s);
 
     // End the program (SIGHUP, as closing a terminal window does; SIGKILL if
     // it is still there after two seconds) and free the terminal. Its streams
     // get their last record first. Run here, on the one thread that runs
     // commands, once the reader thread is done, so nothing still holds it.
     if (std.mem.eql(u8, name, "ghostty close")) {
-        var waited: u32 = 0;
-        while (true) : (waited += 1) {
-            _ = c.pthread_mutex_lock(&term.lock);
-            const done = term.done;
-            _ = c.pthread_mutex_unlock(&term.lock);
-            if (done) break;
-            if (waited == 0) _ = c.kill(term.pid, c.SIGHUP);
-            if (waited == 200) _ = c.kill(term.pid, c.SIGKILL);
-            if (waited > 400) return respondError(id, "the program would not end", s);
-            _ = c.usleep(10_000);
-        }
-        {
-            _ = c.pthread_mutex_lock(&terms_lock);
-            defer _ = c.pthread_mutex_unlock(&terms_lock);
-            for (&terms) |*slot| {
-                if (slot.* == term) slot.* = null;
-            }
-        }
-        _ = c.close(term.fd);
-        c.ghostty_formatter_free(term.fmt);
-        c.ghostty_formatter_free(term.pfmt);
-        if (term.enc != null) c.ghostty_key_encoder_free(term.enc);
-        if (term.menc != null) c.ghostty_mouse_encoder_free(term.menc);
-        c.ghostty_terminal_free(term.t);
-        _ = c.pthread_mutex_destroy(&term.lock);
-        alloc.destroy(term);
+        closeTerm(term) catch return respondError(id, "the program would not end", s);
         return respondValue(id, "{\"Nothing\":{\"span\":{\"start\":0,\"end\":0}}}");
     }
 
     if (std.mem.eql(u8, name, "ghostty input")) {
-        const text = (if (positional(call, 0)) |p| nuStr(p) else null) orelse return respondError(id, "give the text to type", s);
+        const text = (if (positional(call, 1)) |p| nuStr(p) else inputText(input)) orelse return respondError(id, "give the text to type, or pipe it in", s);
         writeAll(term.fd, text);
         return respondValue(id, "{\"Nothing\":{\"span\":{\"start\":0,\"end\":0}}}");
     }
 
     if (std.mem.eql(u8, name, "ghostty key")) {
-        const code = (if (positional(call, 0)) |p| nuStr(p) else null) orelse return respondError(id, "give the key's KeyboardEvent.code, such as ArrowUp or KeyA", s);
+        const code = (if (positional(call, 1)) |p| nuStr(p) else null) orelse return respondError(id, "give the key's KeyboardEvent.code, such as ArrowUp or KeyA", s);
         const text = if (named(call, "text")) |v| nuStr(v) orelse "" else "";
         const mods: i64 = if (named(call, "mods")) |v| nuInt(v) orelse 0 else 0;
         const bytes = encodeKey(term, code, text, mods) catch |e| return respondError(id, @errorName(e), s);
@@ -1003,7 +1051,7 @@ fn run(id: i64, r: V) void {
     }
 
     if (std.mem.eql(u8, name, "ghostty paste")) {
-        const text = (if (positional(call, 0)) |p| nuStr(p) else null) orelse return respondError(id, "give the text to paste", s);
+        const text = (if (positional(call, 1)) |p| nuStr(p) else inputText(input)) orelse return respondError(id, "give the text to paste, or pipe it in", s);
         const bytes = encodePaste(term, text) catch |e| return respondError(id, @errorName(e), s);
         defer alloc.free(bytes);
         writeAll(term.fd, bytes);
@@ -1011,14 +1059,14 @@ fn run(id: i64, r: V) void {
     }
 
     if (std.mem.eql(u8, name, "ghostty resize")) {
-        const cols = (if (positional(call, 0)) |p| nuInt(p) else null) orelse return respondError(id, "give the columns", s);
-        const rows = (if (positional(call, 1)) |p| nuInt(p) else null) orelse return respondError(id, "give the rows", s);
+        const cols = (if (positional(call, 1)) |p| nuInt(p) else null) orelse return respondError(id, "give the columns", s);
+        const rows = (if (positional(call, 2)) |p| nuInt(p) else null) orelse return respondError(id, "give the rows", s);
         resizeTerm(term, @intCast(std.math.clamp(cols, 2, 1000)), @intCast(std.math.clamp(rows, 2, 500)));
         return respondValue(id, "{\"Nothing\":{\"span\":{\"start\":0,\"end\":0}}}");
     }
 
     if (std.mem.eql(u8, name, "ghostty mouse")) {
-        const kind = (if (positional(call, 0)) |p| nuStr(p) else null) orelse return respondError(id, "give press, release or move", s);
+        const kind = (if (positional(call, 1)) |p| nuStr(p) else null) orelse return respondError(id, "give press, release or move", s);
         const button = if (named(call, "button")) |v| nuStr(v) orelse "" else "";
         const x: i64 = if (named(call, "x")) |v| nuInt(v) orelse 0 else 0;
         const y: i64 = if (named(call, "y")) |v| nuInt(v) orelse 0 else 0;
@@ -1030,7 +1078,7 @@ fn run(id: i64, r: V) void {
     }
 
     if (std.mem.eql(u8, name, "ghostty focus")) {
-        const on = (if (positional(call, 0)) |p| nuVal(p, "Bool") else null) orelse return respondError(id, "give true or false", s);
+        const on = (if (positional(call, 1)) |p| nuVal(p, "Bool") else null) orelse return respondError(id, "give true or false", s);
         if (on != .bool) return respondError(id, "give true or false", s);
         var report = false;
         {
@@ -1092,8 +1140,8 @@ fn run(id: i64, r: V) void {
     }
 
     if (std.mem.eql(u8, name, "ghostty window")) {
-        const top = (if (positional(call, 0)) |p| nuInt(p) else null) orelse return respondError(id, "give the top row", s);
-        const height = (if (positional(call, 1)) |p| nuInt(p) else null) orelse return respondError(id, "give the height", s);
+        const top = (if (positional(call, 1)) |p| nuInt(p) else null) orelse return respondError(id, "give the top row", s);
+        const height = (if (positional(call, 2)) |p| nuInt(p) else null) orelse return respondError(id, "give the height", s);
         var out_top: i64 = 0;
         var total: i64 = 0;
         var base: Base = .{};
@@ -1274,54 +1322,61 @@ const signatures =
     \\  {"long":"rows","short":null,"arg":"Int","required":false,"desc":"rows, default 30"},
     \\  {"long":"scrollback","short":null,"arg":"Int","required":false,"desc":"lines of scrollback kept, default 10000"}],
     \\ "input_output_types":[["Nothing","Int"],["Any","Int"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\{"sig":{"name":"ghostty open","description":"The terminal kept by this name, or a new one running the command when there is none. Returns the name.","extra_description":"","search_terms":["terminal","pty"],
+    \\ "required_positional":[{"name":"name","desc":"such as quake","shape":"String"},{"name":"command","desc":"the program and its arguments, such as [bash -l]","shape":{"List":"String"}}],"optional_positional":[],"rest_positional":null,
+    \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"},
+    \\  {"long":"cols","short":null,"arg":"Int","required":false,"desc":"columns, default 100"},
+    \\  {"long":"rows","short":null,"arg":"Int","required":false,"desc":"rows, default 30"},
+    \\  {"long":"scrollback","short":null,"arg":"Int","required":false,"desc":"lines of scrollback kept, default 10000"}],
+    \\ "input_output_types":[["Nothing","String"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty input","description":"Type into a terminal.","extra_description":"","search_terms":[],
-    \\ "required_positional":[{"name":"text","desc":"the bytes to send, such as \"ls\\r\"","shape":"String"}],"optional_positional":[],"rest_positional":null,
+    \\ "required_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"Any"}],"optional_positional":[{"name":"text","desc":"the bytes to send, such as \"ls\\r\"","shape":"String"}],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
-    \\ "input_output_types":[["Int","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\ "input_output_types":[["Nothing","Nothing"],["String","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty window","description":"Rows of the terminal, scrollback included, as HTML.","extra_description":"Row 0 is the oldest line kept, and has the id `base`: row i keeps the id base + i while older rows are dropped, within one `gen`. With --fp, returns {unchanged: true} when the window is as it was.","search_terms":[],
-    \\ "required_positional":[{"name":"top","desc":"first row","shape":"Int"},{"name":"height","desc":"number of rows","shape":"Int"}],"optional_positional":[],"rest_positional":null,
+    \\ "required_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"Any"},{"name":"top","desc":"first row","shape":"Int"},{"name":"height","desc":"number of rows","shape":"Int"}],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"},
     \\  {"long":"fp","short":null,"arg":"String","required":false,"desc":"the fp of the window you have"}],
-    \\ "input_output_types":[["Int",{"Record":[]}]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\ "input_output_types":[["Nothing",{"Record":[]}]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty changes","description":"A stream with one record each time the program writes ({seq, total, base, gen, rows, alive: true}), and a last one when it ends ({alive: false, code}).","extra_description":"With --all and no handle piped in: every terminal's changes on one stream, ones spawned later included, each record with its terminal's handle as `term`. The stream stays open as terminals come and go.","search_terms":[],
-    \\ "required_positional":[],"optional_positional":[],"rest_positional":null,
+    \\ "required_positional":[],"optional_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"Any"}],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"},
     \\  {"long":"all","short":null,"arg":null,"required":false,"desc":"every terminal, on one stream"}],
-    \\ "input_output_types":[["Int",{"List":{"Record":[]}}],["Nothing",{"List":{"Record":[]}}]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\ "input_output_types":[["Nothing",{"List":{"Record":[]}}]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty key","description":"Press a key, named as a browser's KeyboardEvent.code. libghostty encodes it the way the program asked keys to be sent.","extra_description":"--mods is the browser's: 1 shift, 2 alt, 4 ctrl, 8 meta. --text is the KeyboardEvent.key the key made, when it made a character.","search_terms":[],
-    \\ "required_positional":[{"name":"code","desc":"such as ArrowUp, KeyA, Enter","shape":"String"}],"optional_positional":[],"rest_positional":null,
+    \\ "required_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"Any"},{"name":"code","desc":"such as ArrowUp, KeyA, Enter","shape":"String"}],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"},
     \\  {"long":"text","short":null,"arg":"String","required":false,"desc":"the character the key made"},
     \\  {"long":"mods","short":null,"arg":"Int","required":false,"desc":"1 shift, 2 alt, 4 ctrl, 8 meta"}],
-    \\ "input_output_types":[["Int","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\ "input_output_types":[["Nothing","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty paste","description":"Paste text, bracketed when the program asked for bracketed paste.","extra_description":"","search_terms":[],
-    \\ "required_positional":[{"name":"text","desc":"the text","shape":"String"}],"optional_positional":[],"rest_positional":null,
+    \\ "required_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"Any"}],"optional_positional":[{"name":"text","desc":"the text","shape":"String"}],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
-    \\ "input_output_types":[["Int","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\ "input_output_types":[["Nothing","Nothing"],["String","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty resize","description":"Give the terminal a new size; the program is told.","extra_description":"","search_terms":[],
-    \\ "required_positional":[{"name":"cols","desc":"columns","shape":"Int"},{"name":"rows","desc":"rows","shape":"Int"}],"optional_positional":[],"rest_positional":null,
+    \\ "required_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"Any"},{"name":"cols","desc":"columns","shape":"Int"},{"name":"rows","desc":"rows","shape":"Int"}],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
-    \\ "input_output_types":[["Int","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\ "input_output_types":[["Nothing","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty mouse","description":"A mouse event at a cell of the active area, reported the way the program asked for mouse events, or not at all.","extra_description":"","search_terms":[],
-    \\ "required_positional":[{"name":"kind","desc":"press, release or move","shape":"String"}],"optional_positional":[],"rest_positional":null,
+    \\ "required_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"Any"},{"name":"kind","desc":"press, release or move","shape":"String"}],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"},
     \\  {"long":"button","short":null,"arg":"String","required":false,"desc":"left, middle, right, wheelup, wheeldown, wheelleft, wheelright"},
     \\  {"long":"x","short":null,"arg":"Int","required":false,"desc":"column, from 0"},
     \\  {"long":"y","short":null,"arg":"Int","required":false,"desc":"row of the active area, from 0"},
     \\  {"long":"mods","short":null,"arg":"Int","required":false,"desc":"1 shift, 2 alt, 4 ctrl, 8 meta"}],
-    \\ "input_output_types":[["Int","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\ "input_output_types":[["Nothing","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty focus","description":"The page gained or lost focus; reported only when the program asked for focus reports.","extra_description":"","search_terms":[],
-    \\ "required_positional":[{"name":"on","desc":"true when focused","shape":"Boolean"}],"optional_positional":[],"rest_positional":null,
+    \\ "required_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"Any"},{"name":"on","desc":"true when focused","shape":"Boolean"}],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
-    \\ "input_output_types":[["Int","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\ "input_output_types":[["Nothing","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty palette","description":"The terminal's colours, as the style block its HTML refers to.","extra_description":"","search_terms":[],
-    \\ "required_positional":[],"optional_positional":[],"rest_positional":null,
+    \\ "required_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"Any"}],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
-    \\ "input_output_types":[["Int","String"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\ "input_output_types":[["Nothing","String"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty close","description":"End a terminal's program (SIGHUP, then SIGKILL after two seconds) and free the terminal. Its handle is never reused.","extra_description":"","search_terms":[],
-    \\ "required_positional":[],"optional_positional":[],"rest_positional":null,
+    \\ "required_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"Any"}],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
-    \\ "input_output_types":[["Int","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
+    \\ "input_output_types":[["Nothing","Nothing"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty assets","description":"The files a page needs to show a terminal, built into the plugin: its <ghostty-term> element and stylesheet.","extra_description":"","search_terms":["static","web component"],
     \\ "required_positional":[],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
@@ -1331,9 +1386,9 @@ const signatures =
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
     \\ "input_output_types":[["Nothing","String"]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]},
     \\{"sig":{"name":"ghostty info","description":"A terminal's size, row count, write count and whether its program runs.","extra_description":"","search_terms":[],
-    \\ "required_positional":[],"optional_positional":[],"rest_positional":null,
+    \\ "required_positional":[{"name":"terminal","desc":"its name, as given to ghostty open","shape":"Any"}],"optional_positional":[],"rest_positional":null,
     \\ "named":[{"long":"help","short":"h","arg":null,"required":false,"desc":"Display the help message for this command"}],
-    \\ "input_output_types":[["Int",{"Record":[]}]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]}
+    \\ "input_output_types":[["Nothing",{"Record":[]}]],"allow_variants_without_examples":true,"is_filter":false,"creates_scope":false,"allows_unknown_args":false,"category":"Experimental"},"examples":[]}
     \\]}
 ;
 
