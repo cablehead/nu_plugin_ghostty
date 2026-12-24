@@ -10,6 +10,7 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #endif
+#include <sys/time.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <signal.h>

@@ -5,7 +5,7 @@ name: build
 # macOS on Apple silicon, for Linux on x86_64 and aarch64 as static musl
 # binaries that run on any distribution, and for Windows on x86_64 (its own
 # job: Zig and Nushell come as zip files there). Each binary is loaded into
-# Nushell and runs scripts/smoke.nu, then is named
+# Nushell and runs scripts/smoke.nu, and off Windows scripts/open.nu, then is named
 # nu_plugin_ghostty-<ref>-<target>, with its sha256, and uploaded as an
 # artifact. Called by release.yml on a tag and by ci.yml on main and its
 # pull requests; run by hand, it only builds and tests.
@@ -53,6 +53,7 @@ jobs:
           curl -fsSL -o nu.tar.gz "https://github.com/nushell/nushell/releases/download/0.117.0/nu-0.117.0-${{ matrix.nu }}.tar.gz"
           mkdir nu && tar -xzf nu.tar.gz -C nu --strip-components=1
           ./nu/nu --no-config-file --plugins "$PWD/plugin/nu_plugin_ghostty" plugin/scripts/smoke.nu
+          ./nu/nu --no-config-file --plugins "$PWD/plugin/nu_plugin_ghostty" plugin/scripts/open.nu
       - name: name it for the release
         run: |
           name="nu_plugin_ghostty-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"

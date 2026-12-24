@@ -10,12 +10,12 @@
 //
 // With `pane`, the element opens no stream of its own: the page follows one
 // stream for every terminal and dispatches each tick on document as a
-// "ghostty-tick" event, {pane, seq, total, base, gen, rows, alive, code}
+// "ghostty-tick" event, {pane, started, seq, total, base, gen, rows, alive, code}
 // (demo/panes.nu).
 //
 // The server under `src` answers:
-//   GET  {src}/live            SSE, event "tick": {seq, total, base, gen,
-//                              rows, alive} each time the program writes, and
+//   GET  {src}/live            SSE, event "tick": {started, seq, total, base,
+//                              gen, rows, alive} each time the program writes, and
 //                              a last one with alive false and its exit code
 //                              when it ends
 //   GET  {src}/win?top&h&fp    the rows top..top+h as {fp, top, total, base,

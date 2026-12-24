@@ -10,7 +10,7 @@ use http-nu/datastar *
 const STATIC = path self ../static
 
 let cmd = ($env.GHX_CMD? | default 'for i in $(seq 1 3000); do printf "\033[3%dmline %d\033[0m of the scrollback\n" $((i % 7 + 1)) $i; done; PS1="ghostty$ " exec bash --norc --noprofile -i')
-let t = (ghostty spawn [bash -c $cmd] --cols 100 --rows 30)
+let t = (ghostty open demo [bash -c $cmd] --cols 100 --rows 30)
 
 def page [palette: string] {
   let imports = {imports: {datastar: $DATASTAR_ROCKET_JS_PATH}} | to json -r
@@ -36,24 +36,24 @@ def json-resp [] { to json -r | metadata set { merge {'http.response': {headers:
 {|req|
   let body = $in
   match $req.path {
-    "/" => { page ($t | ghostty palette) }
+    "/" => { page (ghostty palette $t) }
     "/term/live" => {
-      $t | ghostty changes | each {|c| {event: "tick", data: ($c | to json -r)} } | to sse
+      ghostty changes $t | each {|c| {event: "tick", data: ($c | to json -r)} } | to sse
     }
     "/term/win" => {
       let q = $req.query
-      $t | ghostty window ($q.top? | default 0 | into int) ($q.h? | default 30 | into int) --fp ($q.fp? | default "") | json-resp
+      ghostty window $t ($q.top? | default 0 | into int) ($q.h? | default 30 | into int) --fp ($q.fp? | default "") | json-resp
     }
     "/term/input" => {
       $body | into string | lines | where {|l| $l != "" } | each {|l|
         let f = ($l | from json)
         match $f.t {
-          "key" => { $t | ghostty key $f.code --text ($f.key? | default "") --mods ($f.mods? | default 0) }
-          "text" => { $t | ghostty input $f.s }
-          "paste" => { $t | ghostty paste $f.s }
-          "resize" => { $t | ghostty resize $f.cols $f.rows }
-          "mouse" => { $t | ghostty mouse $f.kind --button ($f.button? | default "") --x $f.x --y $f.y --mods ($f.mods? | default 0) }
-          "focus" => { $t | ghostty focus $f.on }
+          "key" => { ghostty key $t $f.code --text ($f.key? | default "") --mods ($f.mods? | default 0) }
+          "text" => { $f.s | ghostty input $t }
+          "paste" => { $f.s | ghostty paste $t }
+          "resize" => { ghostty resize $t $f.cols $f.rows }
+          "mouse" => { ghostty mouse $t $f.kind --button ($f.button? | default "") --x $f.x --y $f.y --mods ($f.mods? | default 0) }
+          "focus" => { ghostty focus $t $f.on }
           _ => null
         }
       } | ignore
