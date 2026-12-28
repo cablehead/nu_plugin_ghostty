@@ -31,7 +31,7 @@ const pty_win = @import("pty_win.zig");
 /// answers the engine's Hello with the engine's own version when its minor
 /// is one of these, and with the first otherwise, which nushell refuses.
 const nu_minors = [_][]const u8{ "0.117.", "0.116." };
-const plugin_version = "0.3.0";
+const plugin_version = "0.3.1";
 const alloc = std.heap.c_allocator;
 
 // ---------------------------------------------------------------- output

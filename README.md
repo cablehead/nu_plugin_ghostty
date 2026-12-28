@@ -82,6 +82,7 @@ The build needs [Zig](https://ziglang.org/) 0.17.1 and [libghostty-vt](https://g
 ```sh
 git clone --branch vt-1.0.1 https://github.com/ghostty-org/ghostty
 git -C ghostty apply ../nu_plugin_ghostty/vt-rows-dropped.patch
+(cd ghostty && zig build --fetch=all)  # first: Zig 0.17.1 crashes when a build downloads a package
 (cd ghostty && zig build -Demit-lib-vt -Doptimize=ReleaseFast --prefix "$PWD/../vt")
 VT=$PWD/vt ZIG=path/to/zig ./nu_plugin_ghostty/build.sh
 plugin add ./nu_plugin_ghostty/nu_plugin_ghostty
