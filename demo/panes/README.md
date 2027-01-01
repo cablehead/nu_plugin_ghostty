@@ -1,18 +1,18 @@
 # panes
 
-A [niri](https://github.com/niri-wm/niri)-style strip of terminals in a web page. You can open, split and close them at runtime.
+This example puts several terminals in one web page. They sit side by side in columns, like windows in [niri](https://github.com/niri-wm/niri).
 
 <img src="images/columns.jpg" alt="A browser window showing three terminals in two columns: a list of photos, a file open in Vim, and a web server's log">
 
-The terminals run on the server, in [nu_plugin_ghostty](../../README.md). The browser gets their rows as HTML and runs no terminal emulator.
+http-nu serves the page. [nu_plugin_ghostty](../../README.md) runs the terminals and turns what they show into HTML.
 
-Closing the page doesn't stop the programs. Restarting http-nu does, and each pane gets a new shell.
+If you close the page, your programs keep running. If you restart http-nu, they stop, and each pane starts a new shell.
 
 <table>
-<tr><td width="50%"><img src="images/slide.jpg" alt="Two columns in a browser window too narrow for both"></td><td width="50%"><img src="images/zoom.jpg" alt="One terminal filling the page"></td></tr>
-<tr><td>A column is at least 100 characters wide. The strip scrolls when they don't all fit.</td><td><code>f</code> zooms a pane.</td></tr>
+<tr><td width="50%"><img src="images/slide.jpg" alt="Three columns in a browser window too narrow for all of them"></td><td width="50%"><img src="images/zoom.jpg" alt="One terminal filling the page"></td></tr>
+<tr><td>When the columns don't all fit, press <code>h</code> or <code>l</code> to move along them.</td><td>Press <code>f</code> to make one pane fill the page.</td></tr>
 <tr><td><img src="images/keys.jpg" alt="The list of keys, open in the corner of the page"></td><td><img src="images/windows.jpg" alt="The same terminals in two browser windows"></td></tr>
-<tr><td><code>Cmd+K</code> lists the keys.</td><td>The page open in two windows. A pane opened in one also opens in the other.</td></tr>
+<tr><td>Press <code>Cmd+K</code> to see the keys.</td><td>You can open the page in two windows. What you type in one shows in the other.</td></tr>
 </table>
 
 ## Keys
