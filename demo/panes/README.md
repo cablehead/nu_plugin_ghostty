@@ -12,7 +12,7 @@ If you close the page, your programs keep running. If you restart http-nu, they 
 <tr><td width="50%"><img src="images/slide.jpg" alt="Three columns in a browser window too narrow for all of them"></td><td width="50%"><img src="images/zoom.jpg" alt="One terminal filling the page"></td></tr>
 <tr><td>When the columns don't all fit, press <code>h</code> or <code>l</code> to move along them.</td><td>Press <code>f</code> to make one pane fill the page.</td></tr>
 <tr><td><img src="images/keys.jpg" alt="The list of keys, open in the corner of the page"></td><td><img src="images/windows.jpg" alt="The same terminals in two browser windows"></td></tr>
-<tr><td>Press <code>Cmd+K</code> to see the keys.</td><td>You can open the page in two windows. What you type in one shows in the other.</td></tr>
+<tr><td>Press <code>Cmd+K</code> to see the keys.</td><td>You can open the page in two windows. If you type in one, you see it in the other.</td></tr>
 </table>
 
 ## Keys
