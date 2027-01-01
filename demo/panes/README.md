@@ -1,25 +1,38 @@
 # panes
 
-**Your terminals side by side, in one browser tab.**
+A terminal multiplexer in a web page. It is a [niri](https://github.com/niri-wm/niri)-style strip of terminals that you open, split and close at runtime.
 
 <img src="images/columns.jpg" alt="Three terminals in two columns: a list of photos, a file open in Vim, and a web server's log">
 
-Each terminal gets a column, or part of one. You open, split and close them as you work. When the columns no longer fit, the page slides to the one you're in, as [niri](https://github.com/niri-wm/niri) does with windows.
+The terminals run on the server, in [nu_plugin_ghostty](../../README.md). The page gets their rows as HTML, so the browser runs no terminal emulator. All the terminals share one stream.
 
-The programs run on the machine that serves the page. Close the tab and they keep running. Open it again and everything is where you left it.
+The programs keep running when you close the page. Restarting http-nu starts a new shell in each pane.
 
 <table>
 <tr><td width="50%"><img src="images/slide.jpg" alt="Three columns, slid along to the last one"></td><td width="50%"><img src="images/zoom.jpg" alt="One terminal filling the page"></td></tr>
-<tr><td><b>Add a column.</b> <code>n</code> opens one beside the column you're in, and <code>h</code> and <code>l</code> move between them.</td><td><b>Zoom.</b> <code>f</code> gives one terminal the whole page, and <code>f</code> again puts it back.</td></tr>
+<tr><td>Each column is at least 100 characters wide. When they don't all fit, the strip slides to the one you're in.</td><td><code>f</code> zooms one pane to fill the page.</td></tr>
 <tr><td><img src="images/keys.jpg" alt="The list of keys, open in the corner of the page"></td><td><img src="images/windows.jpg" alt="The same terminals in two browser windows"></td></tr>
-<tr><td><b>See the keys.</b> <code>Cmd+K</code> lists every action, and the key for each.</td><td><b>Open a second window.</b> Both show the same terminals, as they change.</td></tr>
+<tr><td><code>Cmd+K</code> lists the keys.</td><td>Every window on the page shows the same terminals.</td></tr>
 </table>
 
-`Enter`, or a click, types into a terminal. `Cmd+Enter` stops typing, so the keys above work again. Off a Mac, use `Ctrl` for `Cmd`.
+## Keys
 
-## Getting started
+| key | action |
+|---|---|
+| `n` | open a column |
+| `s` | split the column |
+| `h` `l` | go to the previous or next column |
+| `k` `j` | go to the previous or next pane |
+| `f` | zoom |
+| `Enter` | type into the pane |
+| `Cmd+Enter` | stop typing |
+| `Cmd+K` then `x` | close the pane |
 
-Needs a Mac with Apple silicon or Linux, [Nushell](https://www.nushell.sh), and [eget](https://github.com/zyedidia/eget) for the downloads.
+On Linux, use `Ctrl` for `Cmd`.
+
+## Run
+
+You need [Nushell](https://www.nushell.sh) and [eget](https://github.com/zyedidia/eget), on Linux or a Mac with Apple silicon.
 
 ```bash
 git clone https://github.com/cablehead/nu_plugin_ghostty
@@ -30,10 +43,8 @@ eget cablehead/nu_plugin_ghostty --to ./nu_plugin_ghostty
   --plugin ./nu_plugin_ghostty 127.0.0.1:3015 demo/panes/panes.nu
 ```
 
-Then open http://127.0.0.1:3015. Each new terminal runs `nu`, or your login shell where there's no `nu`. Set `GHX_PANE_CMD` to run something else.
+Then open http://127.0.0.1:3015.
 
-## Make it yours
+Each pane runs `nu`, or your login shell if `nu` isn't installed. Set `GHX_PANE_CMD` to run something else.
 
-The whole server is [`panes.nu`](panes.nu), about 200 lines of Nushell, with [`panes.js`](panes.js) and [`panes.css`](panes.css) for the page. The terminals come from [nu_plugin_ghostty](../../README.md).
-
-It's a port of [ptyZZZ's panes example](https://github.com/cablehead/ptyZZZ/tree/main/examples/panes).
+This is a port of [ptyZZZ's panes example](https://github.com/cablehead/ptyZZZ/tree/main/examples/panes).
