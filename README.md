@@ -2,7 +2,7 @@
 
 nu_plugin_ghostty projects terminals into a web page as plain HTML. The terminal itself stays on the server, in [libghostty-vt](https://github.com/ghostty-org/ghostty), [Ghostty](https://ghostty.org/)'s terminal emulator as a library. The browser runs no terminal emulator: no [xterm.js](https://xtermjs.org/), no [ghostty-web](https://github.com/coder/ghostty-web). It shows the HTML it is sent and sends your keys back.
 
-![The panes demo: commands in nu, then asciiquarium, the matrix and a mandelbrot in their own panes, moved between and zoomed](demo/panes.webp)
+![The panes demo: commands in nu, then asciiquarium, the matrix and a mandelbrot in their own panes, moved between and zoomed](demo/panes/panes.webp)
 
 ## The projection
 
@@ -67,10 +67,10 @@ The demos run under [http-nu](https://github.com/cablehead/http-nu) with `--data
 http-nu --datastar-rocket --plugin ./nu_plugin_ghostty 127.0.0.1:3012 demo/term.nu
 ```
 
-[`demo/panes.nu`](demo/panes.nu) projects many, in columns, after [ptyZZZ's panes example](https://github.com/cablehead/ptyZZZ/tree/main/examples/panes). You open, split and close panes while the page is up, and every open window follows along. Cmd+K shows the keys. Every pane's ticks reach the page on a single stream. Each pane runs `nu` if it's on your PATH, or your login shell if not; `GHX_PANE_CMD` runs something else.
+[`demo/panes`](demo/panes) projects many, in columns you open, split and close. Every pane's ticks reach the page on a single stream.
 
 ```sh
-http-nu --datastar-rocket --store ./store --plugin ./nu_plugin_ghostty 127.0.0.1:3015 demo/panes.nu
+http-nu --datastar-rocket --store ./store --plugin ./nu_plugin_ghostty 127.0.0.1:3015 demo/panes/panes.nu
 ```
 
 ## Build

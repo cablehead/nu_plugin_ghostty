@@ -2,7 +2,7 @@
 # static/, many of them, after ptyZZZ's examples/panes. Columns of panes you
 # can open, split and close while the page is up; every open page follows.
 #
-#   http-nu --datastar-rocket --store ./store --plugin ./nu_plugin_ghostty 127.0.0.1:3015 demo/panes.nu
+#   http-nu --datastar-rocket --store ./store --plugin ./nu_plugin_ghostty 127.0.0.1:3015 demo/panes/panes.nu
 #
 # The layout lives in the store. The terminals live in the plugin, each opened
 # by its pane's name, so nothing about them is stored: a restart opens every
@@ -27,7 +27,7 @@
 use http-nu/datastar *
 use http-nu/html *
 
-const STATIC = path self ../static
+const STATIC = path self ../../static
 const PAGE_JS = path self panes.js
 const PAGE_CSS = path self panes.css
 # What each pane runs: GHX_PANE_CMD if set, else nu if it is on PATH, else

@@ -11,7 +11,7 @@
 // With `pane`, the element opens no stream of its own: the page follows one
 // stream for every terminal and dispatches each tick on document as a
 // "ghostty-tick" event, {pane, started, seq, total, base, gen, rows, alive, code}
-// (demo/panes.nu).
+// (demo/panes/panes.nu).
 //
 // The server under `src` answers:
 //   GET  {src}/live            SSE, event "tick": {started, seq, total, base,
